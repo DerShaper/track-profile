@@ -1,0 +1,1587 @@
+import './style.css';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
+import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
+import { dimensionText, formatMetres, KIND_LABELS, num, ProfileChart } from './chart';
+import { ExportDialog, INSET_ASPECTS, type CameraChoice, type ExportRoutes, type InsetShape } from './export';
+import { TopViewDialog, type TopViewSetting } from './topview';
+import { iconSvg } from './logo';
+import {
+  anchorDimension, controlPointDistances, DIMENSION_KINDS, insertionIndex, measure, reanchorDimension, sampleRoute,
+  type Anchor,
+  type Dimension, type DimensionKind, type Point2, type Sample,
+} from './profile';
+import { disposeScan, loadScan, type Scan } from './scan';
+import { canPickFiles, pickScanFiles, readRemembered, rememberedScan, rememberScan } from './scanStore';
+
+// ---------------------------------------------------------------- layout
+
+const ICON_EYE = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>';
+const ICON_EYE_OFF = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3l18 18M10.6 5.1A10.8 10.8 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-3.2 4.1M6.6 6.6A17 17 0 0 0 2 12s3.6 7 10 7a10 10 0 0 0 5.4-1.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>';
+const ICON_TRASH = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>';
+
+// Browser tab icon: the RTC app icon.
+const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]') ?? document.head.appendChild(Object.assign(document.createElement('link'), { rel: 'icon' }));
+favicon.type = 'image/svg+xml';
+favicon.href = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(iconSvg())}`;
+
+const app = document.querySelector<HTMLDivElement>('#app');
+if (!app) throw new Error('Application container not found.');
+app.innerHTML = `
+  <div class="app">
+    <header class="header">
+      <div class="brand"><span class="logo">${iconSvg()}</span><div>Track Profile<div class="subtitle">Dein Gelände im Profil</div></div></div>
+      <div class="header-actions">
+        <label class="file-button"><input id="project-file" type="file" accept=".json,application/json">Projekt öffnen</label>
+        <button id="cancel-project" disabled>Öffnen abbrechen</button>
+        <button id="save-project" disabled>Projekt speichern</button>
+        <button id="export" class="primary" disabled>Exportieren…</button>
+      </div>
+    </header>
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="section"><h2>01 · Scan</h2>
+          <label class="file-button primary"><input id="scan-file" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2">＋ Scan-Dateien laden</label>
+          <p>Bei glTF auch die zugehörigen Dateien auswählen. Alles bleibt auf deinem Gerät.</p>
+          <button id="top-view-setup" class="wide" disabled>Draufsicht für Export festlegen…</button>
+          <div id="status" class="status">Lade einen GLB- oder glTF-Scan, um zu beginnen.</div>
+        </div>
+        <div class="section"><h2>02 · Routen</h2>
+          <div id="route-list" class="route-list"></div>
+          <button id="add-route" class="wide" disabled>＋ Neue Route</button>
+          <div class="row mode-row"><button id="navigate">Navigieren</button><button id="draw" disabled>Zeichnen</button></div>
+          <p>Drehen (ziehen), Verschieben (Rechtsklick + ziehen) und Zoomen (Mausrad) gehen immer. Im Zeichenmodus: Klick setzt einen Punkt, Klick auf die Linie fügt einen ein, Ziehen verschiebt einen Punkt, Punkt anklicken und Entf löscht ihn.</p>
+          <div class="row"><button id="undo" disabled>Rückgängig</button><button id="remove" disabled>Punkt löschen</button><button id="clear" disabled>Leeren</button></div>
+          <div class="field"><label for="spacing">Abtastabstand (m)</label><input id="spacing" type="number" value="0.05" min="0.01" max="100" step="0.01"></div>
+        </div>
+        <div class="section"><h2>03 · Höhenbezug</h2>
+          <div class="field"><label for="zero">Lokale Nullhöhe (m)</label><input id="zero" type="number" value="0" step="0.01"></div>
+          <button id="pick-zero" disabled>Null im Profil wählen</button>
+          <p>Null auf eine Modellhöhe setzen oder einen Punkt im Profil wählen. Das ist keine Höhe über dem Meeresspiegel.</p>
+        </div>
+        <div class="section"><h2>04 · Messen</h2>
+          <button id="measure" disabled>Zwei Profilpunkte wählen</button>
+          <button id="clear-measure" disabled>Auswahl aufheben</button>
+          <p>Misst horizontale Distanz, Höhenunterschied, Oberflächenlänge und Steigung entlang der Route.</p>
+          <div id="measurement" class="hint">Keine Punkte gewählt.</div>
+        </div>
+        <div class="hint">Abgetastet wird die oberste Oberfläche des Scans, also auch Bäume oder Objekte. Maßstab und Genauigkeit hängen vom Scan ab.</div>
+      </aside>
+      <main class="main">
+        <div id="viewport" class="viewport">
+          <div class="viewport-top-left">
+            <div class="overlay"><strong id="scan-title">3D-Scan</strong><span id="scan-info">Lade einen Scan, um zu starten</span></div>
+            <div class="view-buttons" id="view-buttons" role="toolbar" aria-label="Kameraansichten">
+              <button data-view="top" title="Draufsicht (7)">Oben</button>
+              <button data-view="front" title="Vorderansicht (1)">Vorne</button>
+              <button data-view="back" title="Rückansicht (9)">Hinten</button>
+              <button data-view="left" title="Ansicht von links (4)">Links</button>
+              <button data-view="right" title="Ansicht von rechts (3)">Rechts</button>
+              <button data-view="iso" title="3D-Ansicht (5)">3D</button>
+              <button data-view="route" title="Auf die aktive Route zoomen (F)">Route</button>
+            </div>
+          </div>
+          <div class="viewport-help" id="viewport-help"></div>
+          <div class="layers" id="layers">
+            <button class="layers-toggle" id="layers-toggle" aria-expanded="true">Ebenen <span class="chevron">▾</span></button>
+            <div class="layers-body" id="layers-body"></div>
+          </div>
+        </div>
+        <section class="profile">
+          <div class="profile-header">
+            <div><h2>Höhenprofil <span id="profile-route" class="route-chip"></span></h2><p>Horizontale Distanz und relative Höhe · Maßstab 1:1</p></div>
+            <div class="row">
+              <button id="dim-tool" disabled title="Bemaßung zeichnen (D)">⟷ Bemaßen</button>
+              <select id="dim-kind" title="Bemaßungsart"><option value="aligned">Ausgerichtet</option><option value="horizontal">Horizontal</option><option value="vertical">Vertikal</option><option value="height">Höhenkote</option></select>
+              <button id="dim-delete" disabled>Bemaßung löschen</button>
+              <button id="fit">Profil einpassen</button>
+            </div>
+          </div>
+          <div class="chart-wrap"><canvas id="chart" aria-label="Interaktives Höhenprofil"></canvas><div id="chart-empty" class="empty-chart">Setze mindestens zwei Punkte, um ein Profil zu erstellen</div></div>
+          <div class="profile-footer"><span id="profile-length">Distanz <strong>—</strong></span><span id="profile-range">Höhenbereich <strong>—</strong></span><span id="hover-info">Mit der Maus über das Profil fahren, um Werte abzulesen</span><span id="chart-help"></span></div>
+        </section>
+      </main>
+    </div>
+  </div>`;
+
+// Collapsible sidebar sections (state remembered per browser).
+document.querySelectorAll<HTMLElement>('.sidebar .section').forEach((section, index) => {
+  const heading = section.querySelector('h2');
+  if (!heading) return;
+  const body = document.createElement('div');
+  body.className = 'section-body';
+  while (heading.nextSibling) body.append(heading.nextSibling);
+  section.append(body);
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'section-toggle';
+  toggle.innerHTML = `<span>${heading.textContent}</span><span class="chevron">▾</span>`;
+  heading.replaceChildren(toggle);
+  const key = `track-profile-section-${index}`;
+  const apply = (collapsed: boolean) => { section.classList.toggle('collapsed', collapsed); toggle.setAttribute('aria-expanded', String(!collapsed)); };
+  try { apply(localStorage.getItem(key) === '1'); } catch { apply(false); }
+  toggle.addEventListener('click', () => {
+    const collapsed = !section.classList.contains('collapsed');
+    apply(collapsed);
+    try { localStorage.setItem(key, collapsed ? '1' : '0'); } catch { /* storage unavailable */ }
+  });
+});
+
+function element<T extends HTMLElement>(id: string): T {
+  const found = document.getElementById(id);
+  if (!found) throw new Error(`Missing element: ${id}`);
+  return found as T;
+}
+const viewport = element<HTMLDivElement>('viewport');
+const scanFile = element<HTMLInputElement>('scan-file');
+const projectFile = element<HTMLInputElement>('project-file');
+const spacingInput = element<HTMLInputElement>('spacing');
+const zeroInput = element<HTMLInputElement>('zero');
+const status = element<HTMLDivElement>('status');
+const routeList = element<HTMLDivElement>('route-list');
+const dimKind = element<HTMLSelectElement>('dim-kind');
+const chart = new ProfileChart(element<HTMLCanvasElement>('chart'));
+
+function setStatus(message: string, level: 'normal' | 'warn' | 'error' = 'normal'): void {
+  status.textContent = message;
+  status.className = `status ${level === 'normal' ? '' : level}`;
+}
+function report(error: unknown): void {
+  console.error(error);
+  setStatus(error instanceof Error ? error.message : String(error), 'error');
+}
+function on(id: string, callback: () => void): void {
+  element<HTMLButtonElement>(id).addEventListener('click', () => { try { callback(); } catch (error) { report(error); } });
+}
+
+// ---------------------------------------------------------------- 3D scene
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#c6d4d9');
+scene.add(new THREE.HemisphereLight(0xffffff, 0x6f8a92, 2));
+const light = new THREE.DirectionalLight(0xffffff, 1.4);
+light.position.set(1, 3, 2);
+scene.add(light);
+const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 100000);
+camera.position.set(0, 100, 0.1);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+viewport.prepend(renderer.domElement);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.zoomToCursor = true;
+const routesRoot = new THREE.Group();
+scene.add(routesRoot);
+const raycaster = new THREE.Raycaster();
+
+function circleTexture(): THREE.Texture {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 64;
+  const ctx = canvas.getContext('2d')!;
+  ctx.beginPath(); ctx.arc(32, 32, 27, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffffff'; ctx.fill();
+  ctx.lineWidth = 6; ctx.strokeStyle = '#1b2a30'; ctx.stroke();
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+const markerTexture = circleTexture();
+const spriteMaterial = (color: string) => new THREE.SpriteMaterial({ map: markerTexture, color, sizeAttenuation: false, depthTest: false, transparent: true });
+const selectedMaterial = spriteMaterial('#ffffff');
+const hoverMarker = new THREE.Sprite(spriteMaterial('#ffd23f'));
+hoverMarker.visible = false;
+hoverMarker.renderOrder = 20;
+hoverMarker.userData.px = 16;
+scene.add(hoverMarker);
+
+/** Sprite scale for a constant on-screen diameter in CSS pixels. */
+function spriteScale(px: number): number {
+  const height = renderer.getSize(new THREE.Vector2()).y || 1;
+  return (px / height) * 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+}
+
+// ---------------------------------------------------------------- state
+
+const PALETTE = ['#f07c2a', '#e63e6d', '#f5c518', '#8e5cf0', '#22b8a6', '#166a82', '#6bbf3b', '#3a7bd5'];
+
+interface Route {
+  id: string;
+  name: string;
+  color: string;
+  visible: boolean;
+  points: Point2[];
+  dimensions: Dimension[];
+  selected: number[];
+  rev: number;
+  /** Route state the dimension positions were last resolved against. */
+  anchorKey?: string;
+  /** Where the route name sits along the route in the export overview (0 = start, 1 = end). */
+  labelAt?: number;
+}
+interface RouteData { rev: number; spacing: number; maxSamples: number; samples: Sample[]; limited: boolean; effectiveSpacing: number; heights: (number | null)[] }
+interface RouteGraphics { key: string; group: THREE.Group; line: LineSegments2 | null; markers: THREE.Sprite[]; material: THREE.SpriteMaterial }
+type Snapshot = { routes: Omit<Route, 'rev'>[]; activeId: string | null };
+
+let scan: Scan | null = null;
+let routes: Route[] = [];
+let activeId: string | null = null;
+let zero = 0;
+let spacing = 0.05;
+let mode: 'navigate' | 'draw' = 'draw';
+let selectionMode: 'none' | 'zero' | 'measure' = 'none';
+let dimensionTool = false;
+let history: Snapshot[] = [];
+let selectedPoint: number | null = null;
+let hoverPoint: number | null = null;
+let lastFocus: '3d' | 'chart' = '3d';
+let showPoints = true;
+let showCursorMarker = true;
+let showRider = true;
+
+/** Facility name, address and scan date, shown under the title in exports and saved with the project. */
+interface SiteInfo { name: string; address: string; scanDate: string }
+let site: SiteInfo = { name: '', address: '', scanDate: '' };
+
+/** The export's top-view overview as set up after loading the scan: centre, camera height and format. */
+let topView: TopViewSetting | null = null;
+function isoDate(ms: number): string {
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return '';
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+let revCounter = 0;
+let routeCounter = 0;
+const dataCache = new Map<string, RouteData>();
+const graphics = new Map<string, RouteGraphics>();
+const PREVIEW_SAMPLES = 2500;
+const FULL_SAMPLES = 20000;
+
+const activeRoute = (): Route | null => routes.find((r) => r.id === activeId) ?? null;
+const bump = (route: Route) => { route.rev = ++revCounter; };
+const newId = () => `route-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+
+function createRoute(name?: string): Route {
+  routeCounter++;
+  const used = new Set(routes.map((r) => r.color));
+  const color = PALETTE.find((c) => !used.has(c)) ?? PALETTE[routes.length % PALETTE.length];
+  const route: Route = { id: newId(), name: name ?? `Route ${routeCounter}`, color, visible: true, points: [], dimensions: [], selected: [], rev: 0 };
+  bump(route);
+  return route;
+}
+
+function routeData(route: Route, preview = false): RouteData {
+  if (!scan) throw new Error('No scan loaded.');
+  const maxSamples = preview ? PREVIEW_SAMPLES : FULL_SAMPLES;
+  const cached = dataCache.get(route.id);
+  if (cached && cached.rev === route.rev && cached.spacing === spacing && cached.maxSamples >= maxSamples) return cached;
+  const result = sampleRoute(route.points, spacing, scan.heightAt, maxSamples);
+  const data: RouteData = {
+    rev: route.rev, spacing, maxSamples, samples: result.samples, limited: result.limited && !preview,
+    effectiveSpacing: result.spacing, heights: route.points.map((p) => scan!.heightAt(p.x, p.z)),
+  };
+  dataCache.set(route.id, data);
+  return data;
+}
+
+function snapshot(): Snapshot {
+  return {
+    activeId,
+    routes: routes.map((r) => ({
+      id: r.id, name: r.name, color: r.color, visible: r.visible, labelAt: r.labelAt,
+      points: r.points.map((p) => ({ ...p })),
+      dimensions: r.dimensions.map((d) => ({ ...d, a: { ...d.a }, b: { ...d.b }, at: { ...d.at } })),
+      selected: [...r.selected],
+    })),
+  };
+}
+function remember(): void {
+  history.push(snapshot());
+  if (history.length > 100) history.shift();
+}
+/** Record undo state, apply a change to the route's points, and invalidate derived data. */
+function editPoints(route: Route, change: () => void): void {
+  remember();
+  change();
+  route.selected = [];
+  bump(route);
+}
+
+// ---------------------------------------------------------------- 3D route graphics
+
+let lineWidthScale = 1;
+
+function disposeGraphics(gfx: RouteGraphics): void {
+  routesRoot.remove(gfx.group);
+  if (gfx.line) { gfx.line.geometry.dispose(); (gfx.line.material as LineMaterial).dispose(); }
+  gfx.material.dispose();
+}
+
+function buildGraphics(route: Route, active: boolean, key: string): RouteGraphics {
+  const group = new THREE.Group();
+  const material = spriteMaterial(route.color);
+  const gfx: RouteGraphics = { key, group, line: null, markers: [], material };
+  if (!scan || !route.visible) return gfx;
+  const data = routeData(route, !!drag?.moved && active);
+  const size = scan.bounds.getSize(new THREE.Vector3());
+  const lift = Math.max(Math.max(size.x, size.z) * 0.0004, 0.03);
+  const positions: number[] = [];
+  const s = data.samples;
+  for (let i = 1; i < s.length; i++) {
+    if (s[i - 1].height === null || s[i].height === null) continue;
+    positions.push(s[i - 1].x, s[i - 1].height! + lift, s[i - 1].z, s[i].x, s[i].height! + lift, s[i].z);
+  }
+  if (positions.length) {
+    const geometry = new LineSegmentsGeometry();
+    geometry.setPositions(positions);
+    const lineMaterial = new LineMaterial({ color: new THREE.Color(route.color), linewidth: (active ? 4 : 3) * lineWidthScale, depthTest: false, transparent: true, opacity: active ? 1 : 0.85 });
+    lineMaterial.userData.base = active ? 4 : 3;
+    const line = new LineSegments2(geometry, lineMaterial);
+    line.renderOrder = active ? 6 : 4;
+    group.add(line);
+    gfx.line = line;
+  }
+  if (active && showPoints) {
+    route.points.forEach((point, index) => {
+      const height = data.heights[index];
+      if (height === null || height === undefined) return;
+      const sprite = new THREE.Sprite(material);
+      sprite.position.set(point.x, height + lift, point.z);
+      sprite.renderOrder = 10;
+      sprite.userData.index = index;
+      group.add(sprite);
+      gfx.markers.push(sprite);
+    });
+  }
+  routesRoot.add(group);
+  return gfx;
+}
+
+function refreshGraphics(): void {
+  const ids = new Set(routes.map((r) => r.id));
+  for (const [id, gfx] of graphics) if (!ids.has(id)) { disposeGraphics(gfx); graphics.delete(id); dataCache.delete(id); }
+  for (const route of routes) {
+    const active = route.id === activeId;
+    const key = `${route.rev}|${route.color}|${route.visible}|${active}|${spacing}|${active && !!drag?.moved}|${showPoints}`;
+    const existing = graphics.get(route.id);
+    if (existing?.key === key) continue;
+    if (existing) disposeGraphics(existing);
+    graphics.set(route.id, buildGraphics(route, active, key));
+  }
+  updateMarkerStyles();
+}
+
+function updateMarkerStyles(): void {
+  const gfx = activeId ? graphics.get(activeId) : undefined;
+  if (!gfx) return;
+  for (const sprite of gfx.markers) {
+    const index = sprite.userData.index as number;
+    const isSelected = index === selectedPoint;
+    sprite.material = isSelected ? selectedMaterial : gfx.material;
+    sprite.userData.px = isSelected ? 17 : index === hoverPoint ? 19 : index === 0 ? 15 : 13;
+  }
+}
+
+function setLineWidthScale(scale: number): void {
+  lineWidthScale = scale;
+  for (const gfx of graphics.values()) {
+    if (gfx.line) { const m = gfx.line.material as LineMaterial; m.linewidth = (m.userData.base as number) * scale; }
+  }
+}
+
+// ---------------------------------------------------------------- UI rendering
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+}
+
+function routeMeta(route: Route): string {
+  if (!scan || route.points.length < 2) return `${route.points.length} Punkt${route.points.length === 1 ? '' : 'e'}`;
+  const samples = routeData(route).samples;
+  return `${formatMetres(samples.length ? samples[samples.length - 1].distance : 0)} · ${route.points.length} Punkte`;
+}
+
+function renderRouteList(): void {
+  routeList.innerHTML = routes.length ? routes.map((route) => `
+    <div class="route-item ${route.id === activeId ? 'active' : ''} ${route.visible ? '' : 'hidden-route'}" data-id="${route.id}">
+      <label class="swatch" style="--swatch:${route.color}" title="Farbe ändern"><input type="color" value="${route.color}" data-action="color"></label>
+      <div class="route-text">
+        <input class="route-name" value="${escapeHtml(route.name)}" data-action="name" aria-label="Routenname" spellcheck="false">
+        <span class="route-meta" data-meta="${route.id}">${routeMeta(route)}</span>
+      </div>
+      <button class="icon-button" data-action="visible" title="Route ${route.visible ? 'ausblenden' : 'einblenden'}">${route.visible ? ICON_EYE : ICON_EYE_OFF}</button>
+      <button class="icon-button" data-action="delete" title="Route löschen">${ICON_TRASH}</button>
+    </div>`).join('') : '<div class="hint">Noch keine Routen.</div>';
+}
+
+routeList.addEventListener('click', (event) => {
+  const target = event.target as HTMLElement;
+  const item = target.closest<HTMLElement>('.route-item');
+  const route = routes.find((r) => r.id === item?.dataset.id);
+  if (!route) return;
+  const action = target.closest<HTMLElement>('[data-action]')?.dataset.action;
+  try {
+    if (action === 'visible') {
+      route.visible = !route.visible;
+      if (!route.visible && route.id === activeId) selectedPoint = null;
+    } else if (action === 'delete') {
+      remember();
+      routes = routes.filter((r) => r !== route);
+      if (activeId === route.id) setActive(routes[0]?.id ?? null, false);
+      setStatus(`„${route.name}“ gelöscht. Mit „Rückgängig“ wiederherstellen.`);
+    } else {
+      if (route.id !== activeId) setActive(route.id, false);
+      if (action === 'name' || action === 'color') {
+        // Keep the focused input alive: update classes instead of re-rendering the list.
+        routeList.querySelectorAll<HTMLElement>('.route-item').forEach((el) => el.classList.toggle('active', el.dataset.id === activeId));
+        return void refreshAll(false);
+      }
+    }
+    refreshAll();
+  } catch (error) { report(error); }
+});
+routeList.addEventListener('input', (event) => {
+  const target = event.target as HTMLInputElement;
+  const route = routes.find((r) => r.id === target.closest<HTMLElement>('.route-item')?.dataset.id);
+  if (!route) return;
+  if (target.dataset.action === 'name') {
+    route.name = target.value;
+    updateUI();
+  } else if (target.dataset.action === 'color') {
+    route.color = target.value;
+    target.parentElement!.style.setProperty('--swatch', route.color);
+    refreshGraphics();
+    updateUI();
+  }
+});
+routeList.addEventListener('keydown', (event) => {
+  const target = event.target as HTMLInputElement;
+  if (target.dataset.action === 'name' && (event.key === 'Enter' || event.key === 'Escape')) target.blur();
+});
+routeList.addEventListener('focusout', (event) => {
+  const target = event.target as HTMLInputElement;
+  const route = routes.find((r) => r.id === target.closest<HTMLElement>('.route-item')?.dataset.id);
+  if (route && target.dataset.action === 'name' && !route.name.trim()) { route.name = 'Unbenannte Route'; renderRouteList(); updateUI(); }
+});
+
+// ---------------------------------------------------------------- layers panel (3D viewport)
+
+const layersBody = element<HTMLDivElement>('layers-body');
+const DIM_ICONS: Record<string, string> = { aligned: '⤢', horizontal: '↔', vertical: '↕', height: '▼' };
+
+function renderLayers(): void {
+  const focused = document.activeElement;
+  if (focused && layersBody.contains(focused) && focused.tagName === 'SELECT') return;
+  const route = activeRoute();
+  const selectedDim = chart.selectedDimension()?.id;
+  const routeRows = routes.map((r) => `
+    <div class="layer-row ${r.id === activeId ? 'active' : ''} ${r.visible ? '' : 'off'}" data-route="${r.id}" title="Klicken, um das Profil dieser Route anzuzeigen">
+      <button class="icon-button" data-layer="route-visible" title="${r.visible ? 'Ausblenden' : 'Einblenden'}">${r.visible ? ICON_EYE : ICON_EYE_OFF}</button>
+      <span class="dot" style="background:${r.color}"></span><span class="layer-name">${escapeHtml(r.name)}</span>
+    </div>`).join('') || '<div class="layer-empty">Noch keine Routen.</div>';
+  const dims = route?.dimensions ?? [];
+  const anyVisible = dims.some((d) => !d.hidden);
+  const dimRows = dims.map((d) => {
+    const kinds = d.kind === 'height' ? ['height'] : DIMENSION_KINDS.filter((k) => k !== 'height');
+    return `
+    <div class="layer-row dim ${d.id === selectedDim ? 'selected' : ''} ${d.hidden ? 'off' : ''}" data-dim="${d.id}" title="Klicken, um im Profil auszuwählen und zu bearbeiten">
+      <button class="icon-button" data-layer="dim-visible" title="${d.hidden ? 'Einblenden' : 'Ausblenden'}">${d.hidden ? ICON_EYE_OFF : ICON_EYE}</button>
+      <span class="dim-icon">${DIM_ICONS[d.kind]}</span><span class="layer-name">${dimensionText(d, zero)}</span>
+      <select data-layer="dim-kind" ${kinds.length === 1 ? 'disabled' : ''}>${kinds.map((k) => `<option value="${k}" ${k === d.kind ? 'selected' : ''}>${KIND_LABELS[k as keyof typeof KIND_LABELS]}</option>`).join('')}</select>
+      <button class="icon-button" data-layer="dim-delete" title="Löschen">${ICON_TRASH}</button>
+    </div>`;
+  }).join('') || '<div class="layer-empty">Keine Bemaßungen. Im Profil mit ⟷ Bemaßen anlegen.</div>';
+  const section = (id: string, title: string, extra: string, content: string) => `
+    <div class="layers-section ${collapsedLayers.has(id) ? 'collapsed' : ''}">
+      <div class="layers-title" data-layer-section="${id}" role="button" tabindex="0" aria-expanded="${!collapsedLayers.has(id)}"><span><span class="chevron">▾</span> ${title}</span>${extra}</div>
+      <div class="layers-content">${content}</div>
+    </div>`;
+  layersBody.innerHTML =
+    section('routes', `Routen <span class="count">${routes.length}</span>`, '', routeRows) +
+    section('display', 'Anzeige', '', `
+      <label class="layer-check"><input type="checkbox" data-layer="points" ${showPoints ? 'checked' : ''}> Routenpunkte</label>
+      <label class="layer-check"><input type="checkbox" data-layer="cursor" ${showCursorMarker ? 'checked' : ''}> Positionsmarker aus dem Profil</label>
+      <label class="layer-check"><input type="checkbox" data-layer="rider" ${showRider ? 'checked' : ''}> Fahrer-Silhouette im Profil (1,80 m)</label>`) +
+    section('dims', `Bemaßungen <span class="count">${dims.length}</span>${route ? ` · ${escapeHtml(route.name)}` : ''}`,
+      dims.length ? `<button class="icon-button" data-layer="dims-all" title="${anyVisible ? 'Alle ausblenden' : 'Alle einblenden'}">${anyVisible ? ICON_EYE : ICON_EYE_OFF}</button>` : '', dimRows);
+}
+
+const collapsedLayers = new Set<string>();
+try { (JSON.parse(localStorage.getItem('track-profile-layers') ?? '[]') as string[]).forEach((id) => collapsedLayers.add(id)); } catch { /* storage unavailable */ }
+function toggleLayerSection(id: string): void {
+  if (collapsedLayers.has(id)) collapsedLayers.delete(id); else collapsedLayers.add(id);
+  try { localStorage.setItem('track-profile-layers', JSON.stringify([...collapsedLayers])); } catch { /* storage unavailable */ }
+  renderLayers();
+}
+
+function setDimensions(change: (dims: Dimension[]) => Dimension[]): void {
+  const route = activeRoute();
+  if (!route) return;
+  remember();
+  route.dimensions = change(route.dimensions);
+  updateUI();
+}
+
+layersBody.addEventListener('click', (event) => {
+  const target = event.target as HTMLElement;
+  const action = target.closest<HTMLElement>('[data-layer]')?.dataset.layer;
+  const routeId = target.closest<HTMLElement>('[data-route]')?.dataset.route;
+  const dimId = target.closest<HTMLElement>('[data-dim]')?.dataset.dim;
+  const sectionId = target.closest<HTMLElement>('[data-layer-section]')?.dataset.layerSection;
+  try {
+    if (sectionId && !action) {
+      toggleLayerSection(sectionId);
+    } else if (action === 'route-visible' && routeId) {
+      const route = routes.find((r) => r.id === routeId);
+      if (route) { route.visible = !route.visible; if (!route.visible && route.id === activeId) selectedPoint = null; refreshAll(); }
+    } else if (routeId && !action) {
+      setActive(routeId);
+    } else if (action === 'dims-all') {
+      const route = activeRoute();
+      const hide = !!route?.dimensions.some((d) => !d.hidden);
+      setDimensions((dims) => dims.map((d) => ({ ...d, hidden: hide })));
+    } else if (action === 'dim-visible' && dimId) {
+      setDimensions((dims) => dims.map((d) => d.id === dimId ? { ...d, hidden: !d.hidden } : d));
+    } else if (action === 'dim-delete' && dimId) {
+      setDimensions((dims) => dims.filter((d) => d.id !== dimId));
+    } else if (dimId && !action) {
+      const dim = activeRoute()?.dimensions.find((d) => d.id === dimId);
+      if (dim?.hidden) setDimensions((dims) => dims.map((d) => d.id === dimId ? { ...d, hidden: false } : d));
+      lastFocus = 'chart';
+      chart.selectDimension(dimId);
+      updateUI();
+    }
+  } catch (error) { report(error); }
+});
+layersBody.addEventListener('keydown', (event) => {
+  const id = (event.target as HTMLElement).dataset.layerSection;
+  if (id && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); toggleLayerSection(id); }
+});
+layersBody.addEventListener('change', (event) => {
+  const target = event.target as HTMLInputElement | HTMLSelectElement;
+  const action = target.dataset.layer;
+  if (action === 'points') { showPoints = (target as HTMLInputElement).checked; if (!showPoints) { selectedPoint = null; hoverPoint = null; } refreshAll(false); }
+  else if (action === 'cursor') { showCursorMarker = (target as HTMLInputElement).checked; if (!showCursorMarker) hoverMarker.visible = false; }
+  else if (action === 'rider') { showRider = (target as HTMLInputElement).checked; updateUI(); }
+  else if (action === 'dim-kind') {
+    const dimId = target.closest<HTMLElement>('[data-dim]')?.dataset.dim;
+    target.blur();
+    if (dimId) chart.changeKind(dimId, target.value as DimensionKind);
+    updateUI();
+  }
+});
+element<HTMLButtonElement>('layers-toggle').addEventListener('click', () => {
+  const layers = element<HTMLDivElement>('layers');
+  const collapsed = layers.classList.toggle('collapsed');
+  element<HTMLButtonElement>('layers-toggle').setAttribute('aria-expanded', String(!collapsed));
+});
+
+function setActive(id: string | null, refresh = true): void {
+  if (activeId === id) return;
+  activeId = id;
+  selectedPoint = null;
+  hoverPoint = null;
+  selectionMode = 'none';
+  chart.cancel();
+  chart.resetView();
+  if (refresh) refreshAll();
+}
+
+function updateHelp(): void {
+  element<HTMLElement>('viewport-help').textContent = mode === 'draw'
+    ? 'Zeichnen · Klick setzt Punkt · Klick auf Linie fügt ein · Punkt ziehen verschiebt · Entf löscht · ziehen dreht · Rechtsklick + ziehen verschiebt · Mausrad zoomt'
+    : 'Navigieren · ziehen dreht · Rechtsklick + ziehen verschiebt · Mausrad zoomt zum Mauszeiger';
+  element<HTMLElement>('chart-help').textContent = selectionMode !== 'none' ? 'Einen Punkt im Profil anklicken'
+    : dimensionTool && chart.dimensionKind === 'height' ? 'Höhenkote: Punkt anklicken, dann Beschriftung platzieren · Alt: ohne Einrasten · Esc bricht ab · D beendet'
+    : dimensionTool ? 'Start, Ende, dann Maßlinie anklicken · Shift: waagerecht/senkrecht · Alt: ohne Einrasten · Esc bricht ab · D beendet'
+    : 'Mausrad zoomt zum Mauszeiger · ziehen verschiebt · Bemaßung anklicken zum Verschieben · Rechtsklick zum Bearbeiten';
+}
+
+/** Keep dimensions on the same places of the terrain when the route's samples change. */
+function syncDimensions(route: Route, samples: Sample[], preview: boolean): void {
+  const key = `${route.rev}|${spacing}|${preview}`;
+  if (route.anchorKey === key || samples.length < 2) return;
+  route.anchorKey = key;
+  route.dimensions = route.dimensions.map((d) => d.anchors ? reanchorDimension(samples, d) : anchorDimension(samples, d));
+}
+
+function updateUI(): void {
+  const route = activeRoute();
+  let samples: Sample[] = [];
+  if (scan && route) {
+    samples = routeData(route, !!drag?.moved).samples;
+    syncDimensions(route, samples, !!drag?.moved);
+  }
+  const valid = samples.filter((s): s is Sample & { height: number } => s.height !== null);
+  element<HTMLButtonElement>('draw').disabled = !scan;
+  element<HTMLButtonElement>('add-route').disabled = !scan;
+  element<HTMLButtonElement>('top-view-setup').disabled = !scan;
+  element<HTMLButtonElement>('undo').disabled = !history.length;
+  element<HTMLButtonElement>('remove').disabled = !route?.points.length;
+  element<HTMLButtonElement>('clear').disabled = !route?.points.length;
+  element<HTMLButtonElement>('pick-zero').disabled = !valid.length;
+  element<HTMLButtonElement>('measure').disabled = !valid.length;
+  element<HTMLButtonElement>('clear-measure').disabled = !route?.selected.length;
+  element<HTMLButtonElement>('pick-zero').classList.toggle('active', selectionMode === 'zero');
+  element<HTMLButtonElement>('measure').classList.toggle('active', selectionMode === 'measure');
+  element<HTMLButtonElement>('navigate').classList.toggle('active', mode === 'navigate');
+  element<HTMLButtonElement>('draw').classList.toggle('active', mode === 'draw');
+  element<HTMLButtonElement>('dim-tool').disabled = !valid.length;
+  element<HTMLButtonElement>('dim-tool').classList.toggle('active', dimensionTool && selectionMode === 'none');
+  element<HTMLButtonElement>('dim-delete').disabled = !chart.selectedDimension();
+  element<HTMLButtonElement>('save-project').disabled = !scan;
+  element<HTMLButtonElement>('export').disabled = !valid.length;
+  dimKind.value = chart.dimensionKind;
+  element<HTMLDivElement>('chart-empty').style.display = samples.length ? 'none' : 'grid';
+  const chip = element<HTMLElement>('profile-route');
+  chip.textContent = route ? route.name : '';
+  chip.style.setProperty('--chip', route?.color ?? 'transparent');
+  chip.hidden = !route;
+  element<HTMLElement>('profile-length').innerHTML = `Distanz <strong>${samples.length ? formatMetres(samples[samples.length - 1].distance) : '—'}</strong>`;
+  let min = Infinity; let max = -Infinity;
+  valid.forEach((s) => { min = Math.min(min, s.height - zero); max = Math.max(max, s.height - zero); });
+  element<HTMLElement>('profile-range').innerHTML = `Höhenbereich <strong>${valid.length ? `${num(min)} bis ${num(max)} m` : '—'}</strong>`;
+  const selected = route?.selected ?? [];
+  const value = selected.length === 2 ? measure(samples, selected[0], selected[1]) : null;
+  element<HTMLElement>('measurement').textContent = selected.length < 2 ? (selected.length ? 'Punkt A gewählt, jetzt Punkt B wählen.' : 'Keine Punkte gewählt.') :
+    value ? `A → B (entlang der Route): ${num(value.horizontal)} m horizontal · ${value.height >= 0 ? '+' : ''}${num(value.height)} m Höhe · ${num(value.surface)} m Oberfläche · ${value.gradient === null ? 'Steigung nicht definiert' : num(value.gradient, 1) + ' % Steigung'}` :
+    'Messung nicht möglich: Die Auswahl überquert eine Lücke im Scan.';
+  for (const r of routes) {
+    const meta = routeList.querySelector<HTMLElement>(`[data-meta="${r.id}"]`);
+    if (meta && !(r.id === activeId && drag?.moved)) meta.textContent = routeMeta(r);
+  }
+  chart.setTool(selectionMode !== 'none' ? 'pick' : dimensionTool ? 'dimension' : 'pan');
+  chart.setState({ samples, zero, selected, dimensions: route?.dimensions ?? [], color: route?.color ?? '#166a82', showRider });
+  dimKind.value = chart.dimensionKind;
+  renderLayers();
+  updateHelp();
+}
+
+function updateStatus(): void {
+  const route = activeRoute();
+  if (!scan) return;
+  if (!route) { setStatus(`${scan.filename} geladen. Lege eine Route an, um zu zeichnen.`); return; }
+  const data = routeData(route);
+  const gaps = data.samples.filter((s) => s.height === null).length;
+  const warnings: string[] = [];
+  if (gaps) warnings.push(`${gaps} Abtastpunkte haben keine Oberfläche, das Profil hat Lücken.`);
+  if (data.limited) warnings.push(`Maximale Punktzahl erreicht, tatsächlicher Abstand ${num(data.effectiveSpacing)} m.`);
+  setStatus(warnings.length ? warnings.join(' ') : `${scan.filename} geladen. ${data.samples.length ? `„${route.name}“ wird etwa alle ${num(data.effectiveSpacing)} m abgetastet.` : `Klicke auf den Scan, um „${route.name}“ zu zeichnen.`}`, warnings.length ? 'warn' : 'normal');
+}
+
+/** Rebuild everything derived from the route state. */
+function refreshAll(list = true): void {
+  if (selectedPoint !== null && selectedPoint >= (activeRoute()?.points.length ?? 0)) selectedPoint = null;
+  if (scan) refreshGraphics();
+  if (list) renderRouteList();
+  updateUI();
+  if (!drag?.moved) updateStatus();
+}
+
+// ---------------------------------------------------------------- 3D interaction
+
+function frameScan(bounds: THREE.Box3): void {
+  const center = bounds.getCenter(new THREE.Vector3());
+  const size = bounds.getSize(new THREE.Vector3());
+  const distance = Math.max(size.x, size.z, size.y, 1) * 1.4;
+  controls.target.copy(center);
+  camera.position.set(center.x, center.y + distance, center.z + distance * 0.001);
+  camera.near = Math.max(distance / 100000, 0.001);
+  camera.far = distance * 20;
+  camera.updateProjectionMatrix();
+  controls.update();
+}
+
+type CameraView = 'top' | 'front' | 'back' | 'left' | 'right' | 'iso' | 'route';
+const VIEW_DIRECTIONS: Record<Exclude<CameraView, 'route'>, [number, number, number]> = {
+  top: [0, 1, 0.0005], front: [0, 0, 1], back: [0, 0, -1], left: [-1, 0, 0], right: [1, 0, 0], iso: [1, 0.85, 1],
+};
+
+/** Keyboard shortcuts for the views (number-pad layout as in common 3D tools). */
+const VIEW_KEYS: Record<string, CameraView> = { '7': 'top', '1': 'front', '9': 'back', '4': 'left', '3': 'right', '5': 'iso', f: 'route' };
+
+/** Jump the 3D camera to a standard view of the scan, or frame the active route from the current direction. */
+function setCameraView(view: CameraView): void {
+  if (!scan) return;
+  let box = scan.bounds.clone();
+  let dir: THREE.Vector3;
+  if (view === 'route') {
+    const route = activeRoute();
+    const routeBox = new THREE.Box3();
+    if (route) for (const s of routeData(route).samples) if (s.height !== null) routeBox.expandByPoint(new THREE.Vector3(s.x, s.height, s.z));
+    if (!routeBox.isEmpty()) box = routeBox.expandByScalar(Math.max(routeBox.getSize(new THREE.Vector3()).length() * 0.08, 1));
+    dir = camera.position.clone().sub(controls.target).normalize();
+  } else {
+    dir = new THREE.Vector3(...VIEW_DIRECTIONS[view]).normalize();
+  }
+  const center = box.getCenter(new THREE.Vector3());
+  // Distance at which every corner of the box fits in the view.
+  camera.up.set(0, 1, 0);
+  camera.position.copy(center).add(dir);
+  camera.lookAt(center);
+  const inverse = camera.quaternion.clone().invert();
+  const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  const tanH = tanV * camera.aspect;
+  let distance = 1;
+  for (let i = 0; i < 8; i++) {
+    const corner = new THREE.Vector3(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z);
+    const v = corner.sub(center).applyQuaternion(inverse);
+    distance = Math.max(distance, Math.abs(v.x) / tanH + v.z, Math.abs(v.y) / tanV + v.z);
+  }
+  distance *= 1.04;
+  camera.position.copy(center).addScaledVector(dir, distance);
+  camera.far = Math.max(camera.far, distance * 20);
+  camera.updateProjectionMatrix();
+  controls.target.copy(center);
+  controls.update();
+}
+
+element<HTMLDivElement>('view-buttons').addEventListener('click', (event) => {
+  const view = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-view]')?.dataset.view as CameraView | undefined;
+  if (view) setCameraView(view);
+});
+
+function setRay(clientX: number, clientY: number, cam: THREE.Camera = camera): void {
+  const rect = renderer.domElement.getBoundingClientRect();
+  raycaster.setFromCamera(new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1), cam);
+}
+function pickGround(clientX: number, clientY: number): Point2 | null {
+  if (!scan) return null;
+  setRay(clientX, clientY);
+  const hit = raycaster.intersectObject(scan.root, true)[0];
+  return hit ? { x: hit.point.x, z: hit.point.z } : null;
+}
+function toScreen(x: number, y: number, z: number): { x: number; y: number; behind: boolean } {
+  const rect = renderer.domElement.getBoundingClientRect();
+  const p = new THREE.Vector3(x, y, z).project(camera);
+  return { x: rect.left + (p.x + 1) * rect.width / 2, y: rect.top + (1 - p.y) * rect.height / 2, behind: p.z > 1 };
+}
+/** Nearest control point of the active route within the hit radius (pixels). */
+function pickControl(clientX: number, clientY: number, radius = 15): number | null {
+  const route = activeRoute();
+  if (!scan || !route || !route.visible || !showPoints) return null;
+  const heights = routeData(route, true).heights;
+  let nearest: number | null = null;
+  let best = radius;
+  route.points.forEach((point, index) => {
+    const height = heights[index];
+    if (height === null || height === undefined) return;
+    const s = toScreen(point.x, height, point.z);
+    if (s.behind) return;
+    const distance = Math.hypot(clientX - s.x, clientY - s.y);
+    if (distance < best) { nearest = index; best = distance; }
+  });
+  return nearest;
+}
+/** If the cursor is on the active route's line, the index to insert a new point at. */
+function lineInsertIndex(clientX: number, clientY: number): number | null {
+  const route = activeRoute();
+  if (!scan || !route || route.points.length < 2) return null;
+  const samples = routeData(route).samples;
+  let best = 9;
+  let bestSample: Sample | null = null;
+  for (const sample of samples) {
+    if (sample.height === null) continue;
+    const s = toScreen(sample.x, sample.height, sample.z);
+    if (s.behind) continue;
+    const distance = Math.hypot(clientX - s.x, clientY - s.y);
+    if (distance < best) { best = distance; bestSample = sample; }
+  }
+  if (!bestSample) return null;
+  const total = samples[samples.length - 1].distance;
+  if (bestSample.distance < 1e-6 || bestSample.distance > total - 1e-6) return null;
+  const controlDistances = controlPointDistances(route.points);
+  const scale = total / (controlDistances[controlDistances.length - 1] || 1);
+  return insertionIndex(controlDistances.map((d) => d * scale), bestSample.distance);
+}
+
+let drag: { index: number; startX: number; startY: number; x: number; y: number; moved: boolean } | null = null;
+let press: { x: number; y: number } | null = null;
+let dragFrame = 0;
+
+function applyDrag(final: boolean): void {
+  dragFrame = 0;
+  const route = activeRoute();
+  if (!drag || !route) return;
+  const point = pickGround(drag.x, drag.y);
+  if (point) {
+    route.points[drag.index] = point;
+    route.selected = [];
+    bump(route);
+  }
+  if (final) drag = null;
+  try { refreshAll(false); } catch (error) { report(error); }
+}
+
+// Capture phase: runs before OrbitControls so grabbing a point never starts an orbit.
+viewport.addEventListener('pointerdown', (event) => {
+  if (event.target !== renderer.domElement) return;
+  lastFocus = '3d';
+  (document.activeElement as HTMLElement | null)?.blur?.();
+  press = event.button === 0 ? { x: event.clientX, y: event.clientY } : null;
+  if (mode !== 'draw' || event.button !== 0 || !scan) return;
+  const index = pickControl(event.clientX, event.clientY);
+  if (index === null) return;
+  controls.enabled = false;
+  drag = { index, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY, moved: false };
+  selectedPoint = index;
+  updateMarkerStyles();
+  renderer.domElement.setPointerCapture(event.pointerId);
+  renderer.domElement.style.cursor = 'grabbing';
+}, { capture: true });
+
+window.addEventListener('pointermove', (event) => {
+  if (drag) {
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    if (!drag.moved) {
+      if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 3) return;
+      remember();
+      drag.moved = true;
+    }
+    if (!dragFrame) dragFrame = requestAnimationFrame(() => applyDrag(false));
+    return;
+  }
+  if (event.target !== renderer.domElement || event.buttons !== 0) return;
+  const next = mode === 'draw' ? pickControl(event.clientX, event.clientY) : null;
+  if (next !== hoverPoint) { hoverPoint = next; updateMarkerStyles(); }
+  renderer.domElement.style.cursor = mode !== 'draw' ? 'grab' : next !== null ? 'grab' : 'crosshair';
+});
+
+window.addEventListener('pointerup', (event) => {
+  if (drag) {
+    controls.enabled = true;
+    if (dragFrame) cancelAnimationFrame(dragFrame);
+    if (drag.moved) applyDrag(true);
+    drag = null;
+    press = null;
+    renderer.domElement.style.cursor = 'grab';
+    return;
+  }
+  const start = press;
+  press = null;
+  if (!start || event.button !== 0 || event.target !== renderer.domElement || mode !== 'draw' || !scan) return;
+  if (Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 5) return;
+  try { addPointAt(event.clientX, event.clientY); } catch (error) { report(error); }
+});
+
+function addPointAt(clientX: number, clientY: number): void {
+  let route = activeRoute();
+  if (!route) {
+    remember();
+    route = createRoute();
+    routes.push(route);
+    activeId = route.id;
+  }
+  if (!route.visible) { setStatus(`„${route.name}“ ist ausgeblendet. Blende sie ein, um ihre Punkte zu bearbeiten.`, 'warn'); return; }
+  const point = pickGround(clientX, clientY);
+  if (!point) { setStatus('Klicke auf einen sichtbaren Teil des Scans, um einen Punkt zu setzen.', 'warn'); return; }
+  const insertAt = lineInsertIndex(clientX, clientY);
+  const target = route;
+  editPoints(target, () => {
+    if (insertAt !== null) { target.points.splice(insertAt, 0, point); selectedPoint = insertAt; }
+    else { target.points.push(point); selectedPoint = target.points.length - 1; }
+  });
+  refreshAll();
+}
+
+function removeSelectedPoint(): void {
+  const route = activeRoute();
+  if (!route || !route.points.length) return;
+  const index = selectedPoint ?? route.points.length - 1;
+  editPoints(route, () => route.points.splice(index, 1));
+  selectedPoint = route.points.length ? Math.min(index, route.points.length - 1) : null;
+  refreshAll();
+}
+
+// ---------------------------------------------------------------- chart interaction
+
+element<HTMLCanvasElement>('chart').addEventListener('pointerdown', () => { lastFocus = 'chart'; (document.activeElement as HTMLElement | null)?.blur?.(); });
+
+chart.onHover = (index) => {
+  const info = element<HTMLElement>('hover-info');
+  const route = activeRoute();
+  const samples = route && scan ? routeData(route, true).samples : [];
+  if (index === null || !samples[index] || samples[index].height === null) {
+    hoverMarker.visible = false;
+    info.textContent = index === null ? 'Mit der Maus über das Profil fahren, um Werte abzulesen' : 'An dieser Stelle gibt es keine Scan-Oberfläche';
+    return;
+  }
+  const sample = samples[index];
+  hoverMarker.position.set(sample.x, sample.height!, sample.z);
+  hoverMarker.visible = showCursorMarker;
+  info.textContent = `${num(sample.distance)} m entlang der Route · ${num(sample.height! - zero)} m relative Höhe`;
+};
+chart.onSelect = (index) => {
+  const route = activeRoute();
+  if (!route) return;
+  const samples = routeData(route).samples;
+  if (selectionMode === 'zero') {
+    zero = samples[index].height!;
+    zeroInput.value = zero.toFixed(3);
+    selectionMode = 'none';
+  } else if (selectionMode === 'measure') {
+    if (route.selected.length === 2) route.selected = [];
+    route.selected.push(index);
+    if (route.selected.length === 2) selectionMode = 'none';
+  }
+  updateUI();
+};
+chart.onEditStart = () => remember();
+chart.onDimensionsChange = (dimensions) => {
+  const route = activeRoute();
+  if (route && scan) {
+    // Re-anchor only the dimensions that were drawn or edited.
+    const samples = routeData(route, !!drag?.moved).samples;
+    const previous = new Set(route.dimensions);
+    route.dimensions = dimensions.map((d) => previous.has(d) && d.anchors ? d : anchorDimension(samples, d));
+  }
+  updateUI();
+};
+chart.onDimensionSelect = () => updateUI();
+
+// Right-click menu for dimensions in the profile.
+const dimMenu = document.createElement('div');
+dimMenu.className = 'context-menu';
+dimMenu.hidden = true;
+dimMenu.setAttribute('role', 'menu');
+document.body.append(dimMenu);
+let menuDimId: string | null = null;
+
+function closeDimMenu(): void {
+  dimMenu.hidden = true;
+  menuDimId = null;
+}
+
+chart.onContextMenu = (dim, clientX, clientY) => {
+  lastFocus = 'chart';
+  menuDimId = dim.id;
+  const kinds = dim.kind === 'height' ? [] : DIMENSION_KINDS.filter((k) => k !== 'height');
+  dimMenu.innerHTML = `
+    <div class="menu-title">${DIM_ICONS[dim.kind]} ${dimensionText(dim, zero)}</div>
+    ${kinds.map((k) => `<button role="menuitemradio" aria-checked="${k === dim.kind}" data-kind="${k}"><span class="check">${k === dim.kind ? '✓' : ''}</span>${KIND_LABELS[k]}</button>`).join('')}
+    ${kinds.length ? '<div class="menu-sep"></div>' : ''}
+    <button role="menuitem" data-menu="hide"><span class="check"></span>Ausblenden</button>
+    <button role="menuitem" data-menu="delete" class="danger"><span class="check"></span>Löschen</button>`;
+  dimMenu.hidden = false;
+  const rect = dimMenu.getBoundingClientRect();
+  dimMenu.style.left = `${Math.min(clientX, window.innerWidth - rect.width - 8)}px`;
+  dimMenu.style.top = `${Math.min(clientY, window.innerHeight - rect.height - 8)}px`;
+};
+dimMenu.addEventListener('click', (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button');
+  const id = menuDimId;
+  if (!button || !id) return;
+  closeDimMenu();
+  if (button.dataset.kind) { chart.changeKind(id, button.dataset.kind as DimensionKind); updateUI(); }
+  else if (button.dataset.menu === 'hide') setDimensions((dims) => dims.map((d) => d.id === id ? { ...d, hidden: true } : d));
+  else if (button.dataset.menu === 'delete') setDimensions((dims) => dims.filter((d) => d.id !== id));
+});
+dimMenu.addEventListener('contextmenu', (event) => event.preventDefault());
+window.addEventListener('pointerdown', (event) => { if (!dimMenu.hidden && !dimMenu.contains(event.target as Node)) closeDimMenu(); }, { capture: true });
+window.addEventListener('blur', closeDimMenu);
+window.addEventListener('resize', closeDimMenu);
+dimKind.addEventListener('change', () => { chart.setDimensionKind(dimKind.value as DimensionKind); updateUI(); });
+
+// ---------------------------------------------------------------- buttons & keys
+
+function undo(): void {
+  const previous = history.pop();
+  if (!previous) return;
+  routes = previous.routes.map((r) => ({ ...r, rev: 0 }));
+  routes.forEach(bump);
+  if (activeId !== previous.activeId) { activeId = previous.activeId; chart.resetView(); }
+  selectedPoint = null;
+  refreshAll();
+}
+
+on('navigate', () => { mode = 'navigate'; hoverPoint = null; updateMarkerStyles(); updateUI(); });
+on('draw', () => { mode = 'draw'; updateUI(); });
+on('add-route', () => {
+  remember();
+  const route = createRoute();
+  routes.push(route);
+  setActive(route.id, false);
+  mode = 'draw';
+  refreshAll();
+  routeList.querySelector<HTMLInputElement>(`[data-id="${route.id}"] .route-name`)?.select();
+});
+on('undo', undo);
+on('remove', removeSelectedPoint);
+on('clear', () => { const route = activeRoute(); if (route?.points.length) { editPoints(route, () => { route.points = []; }); selectedPoint = null; refreshAll(); } });
+on('pick-zero', () => { selectionMode = selectionMode === 'zero' ? 'none' : 'zero'; updateUI(); });
+on('measure', () => { const route = activeRoute(); selectionMode = selectionMode === 'measure' ? 'none' : 'measure'; if (route) route.selected = []; updateUI(); });
+on('clear-measure', () => { const route = activeRoute(); if (route) route.selected = []; selectionMode = 'none'; updateUI(); });
+on('dim-tool', () => { dimensionTool = !dimensionTool; selectionMode = 'none'; updateUI(); });
+on('dim-delete', () => { chart.deleteSelectedDimension(); updateUI(); });
+on('fit', () => chart.resetView());
+
+window.addEventListener('keydown', (event) => {
+  const target = event.target as HTMLElement;
+  if (!dimMenu.hidden && event.key === 'Escape') { closeDimMenu(); return; }
+  if (exportDialog.isOpen || topViewDialog.isOpen || target.matches('input, select, textarea')) return;
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') { event.preventDefault(); undo(); return; }
+  if (event.key === 'Delete' || event.key === 'Backspace') {
+    if (lastFocus === 'chart') { if (chart.deleteSelectedDimension()) updateUI(); }
+    else if (selectedPoint !== null) removeSelectedPoint();
+    event.preventDefault();
+  } else if (event.key === 'Escape') {
+    if (selectionMode !== 'none') selectionMode = 'none';
+    else if (!chart.cancel()) { if (dimensionTool) dimensionTool = false; else selectedPoint = null; }
+    updateMarkerStyles();
+    updateUI();
+  } else if (!event.ctrlKey && !event.metaKey && !event.altKey && VIEW_KEYS[event.key.toLowerCase()]) {
+    setCameraView(VIEW_KEYS[event.key.toLowerCase()]);
+  } else if (event.key.toLowerCase() === 'd' && !event.ctrlKey && !event.metaKey && !element<HTMLButtonElement>('dim-tool').disabled) {
+    dimensionTool = !dimensionTool;
+    selectionMode = 'none';
+    updateUI();
+  }
+});
+
+zeroInput.addEventListener('change', () => {
+  const value = Number(zeroInput.value);
+  if (!zeroInput.value.trim() || !Number.isFinite(value)) { zeroInput.value = String(zero); setStatus('Bitte eine gültige Nullhöhe eingeben.', 'error'); return; }
+  zero = value; updateUI();
+});
+spacingInput.addEventListener('change', () => {
+  const value = Number(spacingInput.value);
+  if (!spacingInput.value.trim() || !Number.isFinite(value) || value < 0.01 || value > 100) {
+    spacingInput.value = String(spacing);
+    setStatus('Der Abtastabstand muss zwischen 0,01 und 100 m liegen.', 'error');
+    return;
+  }
+  spacing = value;
+  routes.forEach((r) => { r.selected = []; });
+  try { refreshAll(); } catch (error) { report(error); }
+});
+
+// ---------------------------------------------------------------- projects
+
+interface ProjectRoute { name: string; color: string; visible: boolean; points: Point2[]; dimensions: Dimension[]; selected: number[]; labelAt?: number }
+interface Project {
+  version: 2;
+  scanName: string;
+  fingerprint: string;
+  zero: number;
+  spacing: number;
+  routes: ProjectRoute[];
+  activeIndex: number;
+  site?: SiteInfo;
+  topView?: TopViewSetting;
+}
+let pendingProject: Project | null = null;
+
+const isNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+function profilePoint(value: unknown): { d: number; h: number } {
+  const p = value as Record<string, unknown> | null;
+  if (!p || !isNumber(p.d) || !isNumber(p.h)) throw new Error('Ungültige Bemaßung im Projekt.');
+  return { d: p.d, h: p.h };
+}
+/** Saved dimension anchors; invalid or missing anchors are recreated from the profile positions. */
+function dimensionAnchors(value: unknown): Dimension['anchors'] {
+  const v = value as Record<string, unknown> | null;
+  const anchor = (x: unknown): Anchor | null => {
+    const p = x as Record<string, unknown> | null;
+    if (!p || !isNumber(p.x) || !isNumber(p.z) || !isNumber(p.h) || !(p.dh === null || isNumber(p.dh))) return null;
+    return { x: p.x, z: p.z, h: p.h, dh: p.dh as number | null };
+  };
+  const at = v?.at as Record<string, unknown> | undefined;
+  const a = anchor(v?.a);
+  const b = anchor(v?.b);
+  if (!a || !b || !at || !isNumber(at.dd) || !isNumber(at.dh)) return undefined;
+  return { a, b, at: { dd: at.dd, dh: at.dh } };
+}
+
+function routePoints(value: unknown): Point2[] {
+  if (!Array.isArray(value) || value.length > 10000) throw new Error('Ungültige Route im Projekt.');
+  return value.map((item: unknown) => {
+    const point = item as Record<string, unknown> | null;
+    if (!point || !isNumber(point.x) || !isNumber(point.z)) throw new Error('Ungültiger Routenpunkt im Projekt.');
+    return { x: point.x, z: point.z };
+  });
+}
+function selection(value: unknown): number[] {
+  if (!Array.isArray(value) || value.length > 2 || !value.every((n) => Number.isInteger(n) && n >= 0 && n < FULL_SAMPLES)) throw new Error('Ungültige Messauswahl im Projekt.');
+  return value as number[];
+}
+
+function projectFrom(value: unknown): Project {
+  if (!value || typeof value !== 'object') throw new Error('Ungültige Projektdatei.');
+  const p = value as Record<string, unknown>;
+  if ((p.version !== 1 && p.version !== 2) || typeof p.scanName !== 'string' || typeof p.fingerprint !== 'string' ||
+      !isNumber(p.zero) || !isNumber(p.spacing) || p.spacing < 0.01 || p.spacing > 100) {
+    throw new Error('Ungültige oder nicht unterstützte Projektdatei.');
+  }
+  if (p.version === 1) {
+    return {
+      version: 2, scanName: p.scanName, fingerprint: p.fingerprint, zero: p.zero, spacing: p.spacing, activeIndex: 0,
+      routes: [{ name: 'Route 1', color: PALETTE[0], visible: true, points: routePoints(p.points), dimensions: [], selected: selection(p.selected) }],
+    };
+  }
+  if (!Array.isArray(p.routes) || p.routes.length > 200) throw new Error('Ungültige Routen im Projekt.');
+  const projectRoutes = p.routes.map((item: unknown): ProjectRoute => {
+    const r = item as Record<string, unknown> | null;
+    if (!r || typeof r.name !== 'string' || typeof r.color !== 'string' || !/^#[0-9a-f]{6}$/i.test(r.color) || typeof r.visible !== 'boolean' || !Array.isArray(r.dimensions) || r.dimensions.length > 1000) {
+      throw new Error('Ungültige Route im Projekt.');
+    }
+    const dimensions = r.dimensions.map((value: unknown, index): Dimension => {
+      const d = value as Record<string, unknown> | null;
+      if (!d || !DIMENSION_KINDS.includes(d.kind as DimensionKind)) throw new Error('Ungültige Bemaßung im Projekt.');
+      const a = profilePoint(d.a);
+      return {
+        id: `dim-${index}-${Math.random().toString(36).slice(2, 7)}`, kind: d.kind as DimensionKind,
+        a, b: d.kind === 'height' ? a : profilePoint(d.b), at: profilePoint(d.at), hidden: d.hidden === true,
+        anchors: dimensionAnchors(d.anchors),
+      };
+    });
+    const labelAt = isNumber(r.labelAt) ? Math.min(1, Math.max(0, r.labelAt)) : undefined;
+    return { name: r.name.slice(0, 200), color: r.color, visible: r.visible, points: routePoints(r.points), dimensions, selected: selection(r.selected), labelAt };
+  });
+  const activeIndex = Number.isInteger(p.activeIndex) ? Math.max(0, Math.min(projectRoutes.length - 1, p.activeIndex as number)) : 0;
+  const s = p.site as Record<string, unknown> | undefined;
+  const savedSite = s && typeof s.name === 'string' && typeof s.scanDate === 'string' && (s.scanDate === '' || /^\d{4}-\d{2}-\d{2}$/.test(s.scanDate))
+    ? { name: s.name.slice(0, 200), address: typeof s.address === 'string' ? s.address.slice(0, 300) : '', scanDate: s.scanDate } : undefined;
+  const t = p.topView as Record<string, unknown> | undefined;
+  const savedTopView = t && isNumber(t.x) && isNumber(t.z) && isNumber(t.height) && t.height > 0 && typeof t.shape === 'string' && t.shape in INSET_ASPECTS
+    ? { x: t.x, z: t.z, height: t.height, shape: t.shape as InsetShape } : undefined;
+  return { version: 2, scanName: p.scanName, fingerprint: p.fingerprint, zero: p.zero, spacing: p.spacing, routes: projectRoutes, activeIndex, site: savedSite, topView: savedTopView };
+}
+
+function applyProject(project: Project): void {
+  if (!scan || scan.fingerprint !== project.fingerprint) throw new Error(`Der Scan passt nicht zum Projekt. Wähle den originalen Scan „${project.scanName}“ und seine zugehörigen Dateien.`);
+  spacing = project.spacing;
+  spacingInput.value = String(spacing);
+  zero = project.zero;
+  zeroInput.value = String(zero);
+  routeCounter = 0;
+  routes = project.routes.map((r) => {
+    const route = createRoute(r.name);
+    Object.assign(route, { color: r.color, visible: r.visible, points: r.points, dimensions: r.dimensions, selected: [], labelAt: r.labelAt });
+    const samples = routeData(route).samples;
+    if (r.selected.every((i) => i < samples.length && samples[i].height !== null)) route.selected = r.selected;
+    return route;
+  });
+  activeId = routes[project.activeIndex]?.id ?? null;
+  site = project.site ? { ...project.site } : { name: '', address: '', scanDate: isoDate(scan.modified) };
+  topView = project.topView ? { ...project.topView } : null;
+  history = [];
+  selectedPoint = null;
+  pendingProject = null;
+  element<HTMLButtonElement>('cancel-project').disabled = true;
+  chart.resetView();
+  refreshAll();
+  setStatus(`Projekt mit ${routes.length} Route${routes.length === 1 ? '' : 'n'} geöffnet. ${status.textContent}`, status.classList.contains('warn') ? 'warn' : 'normal');
+}
+
+on('cancel-project', () => {
+  pendingProject = null;
+  element<HTMLButtonElement>('cancel-project').disabled = true;
+  setStatus(scan ? `${scan.filename} bleibt geöffnet.` : 'Lade einen GLB- oder glTF-Scan, um zu beginnen.');
+});
+on('save-project', () => {
+  if (!scan) return;
+  const project: Project = {
+    version: 2, scanName: scan.filename, fingerprint: scan.fingerprint, zero, spacing, site, topView: topView ?? undefined,
+    activeIndex: Math.max(0, routes.findIndex((r) => r.id === activeId)),
+    routes: routes.map((r) => ({ name: r.name, color: r.color, visible: r.visible, points: r.points, dimensions: r.dimensions, selected: r.selected, labelAt: r.labelAt })),
+  };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url; link.download = 'track-profile-project.json'; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+projectFile.addEventListener('change', async () => {
+  try {
+    const file = projectFile.files?.[0];
+    if (!file) return;
+    pendingProject = projectFrom(JSON.parse(await file.text()));
+    element<HTMLButtonElement>('cancel-project').disabled = false;
+    if (scan && scan.fingerprint === pendingProject.fingerprint) { applyProject(pendingProject); return; }
+    // Reopen the scan from where it was loaded before, if the browser remembers it and it has not moved.
+    const handles = await rememberedScan(pendingProject.fingerprint);
+    if (handles) {
+      setStatus(`„${pendingProject.scanName}“ wird geöffnet…`);
+      const files = await readRemembered(handles);
+      if (files) {
+        const opened = await openScan(files, handles, true);
+        if (opened) return;
+      }
+    }
+    setStatus(`Wähle den originalen Scan „${pendingProject.scanName}“ und seine zugehörigen Dateien, um das Projekt zu öffnen${handles ? ' (die Datei wurde verschoben oder der Zugriff nicht erlaubt)' : ''}.`, 'warn');
+  } catch (error) { report(error); }
+  finally { projectFile.value = ''; }
+});
+
+// With the File System Access API, remember the scan's files so projects can reopen it later.
+scanFile.closest('label')!.addEventListener('click', async (event) => {
+  if (!canPickFiles) return;
+  event.preventDefault();
+  try {
+    const handles = await pickScanFiles();
+    if (handles?.length) await openScan(await Promise.all(handles.map((h) => h.getFile())), handles);
+  } catch (error) { report(error); }
+});
+scanFile.addEventListener('change', async () => {
+  if (!scanFile.files?.length) return;
+  try { await openScan(Array.from(scanFile.files)); } finally { scanFile.value = ''; }
+});
+
+/** Load scan files. With `quiet`, a fingerprint mismatch returns false instead of reporting an error. */
+async function openScan(files: File[], handles?: FileSystemFileHandle[], quiet = false): Promise<boolean> {
+  try {
+    setStatus('Scan wird geladen und aufbereitet…');
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    const loaded = await loadScan(files);
+    if (pendingProject && pendingProject.fingerprint !== loaded.fingerprint && quiet) {
+      disposeScan(loaded);
+      return false;
+    }
+    if (pendingProject && pendingProject.fingerprint !== loaded.fingerprint) {
+      disposeScan(loaded);
+      throw new Error(`Der Scan passt nicht zum Projekt. Wähle den originalen Scan „${pendingProject.scanName}“ und seine zugehörigen Dateien.`);
+    }
+    if (scan) { scene.remove(scan.root); disposeScan(scan); }
+    for (const gfx of graphics.values()) disposeGraphics(gfx);
+    graphics.clear();
+    dataCache.clear();
+    scan = loaded;
+    scene.add(scan.root);
+    routeCounter = 0;
+    routes = [createRoute()];
+    activeId = routes[0].id;
+    history = []; selectedPoint = null; zero = 0; zeroInput.value = '0';
+    frameScan(scan.bounds);
+    const size = scan.bounds.getSize(new THREE.Vector3());
+    element<HTMLElement>('scan-title').textContent = scan.filename;
+    element<HTMLElement>('scan-info').textContent = `${num(size.x, 1)} × ${num(size.z, 1)} m · lokale Einheiten`;
+    mode = 'draw';
+    chart.resetView();
+    if (handles) void rememberScan(loaded.fingerprint, handles);
+    site = { name: '', address: '', scanDate: isoDate(loaded.modified) };
+    topView = null;
+    if (pendingProject) applyProject(pendingProject); else refreshAll();
+    // Set up the export's top view right away, unless the project already has one.
+    if (!topView) topViewDialog.open();
+    return true;
+  } catch (error) { report(error); return false; }
+}
+
+// ---------------------------------------------------------------- export
+
+function createExportCamera(choice: CameraChoice): { camera: THREE.PerspectiveCamera; target: THREE.Vector3 } {
+  if (choice === 'current') return { camera: camera.clone(), target: controls.target.clone() };
+  const aspect = viewport.clientWidth / Math.max(viewport.clientHeight, 1);
+  const cam = topCamera(aspect);
+  return { camera: cam, target: cam.userData.target as THREE.Vector3 };
+}
+
+/** Camera looking straight down; frames the visible routes (or the whole scan), times `margin`. */
+function topCamera(aspect: number, wholeScan = false, margin = 1.25): THREE.PerspectiveCamera {
+  const cam = camera.clone();
+  const route = activeRoute();
+  const box = new THREE.Box3();
+  if (!wholeScan) {
+    for (const r of routes) {
+      if (!r.visible && r !== route) continue;
+      for (const s of routeData(r).samples) if (s.height !== null) box.expandByPoint(new THREE.Vector3(s.x, s.height, s.z));
+    }
+  }
+  if (box.isEmpty() && scan) box.copy(scan.bounds);
+  const center = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+  const tan = Math.tan(THREE.MathUtils.degToRad(cam.fov / 2));
+  const distance = Math.max(size.z / 2 / tan, size.x / 2 / tan / aspect, 5) * margin + size.y / 2;
+  cam.position.set(center.x, box.max.y + distance, center.z + distance * 0.001);
+  cam.up.set(0, 1, 0);
+  cam.lookAt(center.x, center.y, center.z);
+  cam.near = Math.max(distance / 10000, 0.001);
+  cam.far = distance * 20;
+  cam.userData.target = center.clone();
+  return cam;
+}
+
+/**
+ * 3D view for the export, without intermediate route points. 'active': only the profiled route with
+ * labelled start and end. 'all': every route as an overview, each labelled with its name, plus a legend.
+ */
+function capture3D(width: number, height: number, cam: THREE.PerspectiveCamera, k: number, mode: ExportRoutes = 'active'): HTMLCanvasElement {
+  const viewportWidth = renderer.getSize(new THREE.Vector2()).x;
+  const out = capture3DPlain(width, height, cam, () => setLineWidthScale(Math.max(width / Math.max(viewportWidth, 1), 0.7)), mode);
+  const ctx = out.getContext('2d')!;
+  if (mode === 'all') {
+    exportLabels = { camera: cam, width, height, hits: [] };
+    for (const route of routes) drawRouteEnds(ctx, cam, width, height, k, route, 'name');
+    drawRouteLegend(ctx, height, k);
+  } else {
+    const route = activeRoute();
+    if (route) drawRouteEnds(ctx, cam, width, height, k, route, 'start-end');
+  }
+  return out;
+}
+
+/** Route-name labels of the last overview capture (in that image's pixels), for dragging them in the preview. */
+let exportLabels: { camera: THREE.PerspectiveCamera; width: number; height: number; hits: { routeId: string; x: number; y: number; w: number; h: number; ax: number; ay: number }[] } | null = null;
+
+/** The route-name label at a point of the export's 3D image, with the route point it is attached to. */
+function labelHit(x: number, y: number): { routeId: string; ax: number; ay: number } | null {
+  const pad = 4;
+  const hit = [...(exportLabels?.hits ?? [])].reverse().find((b) => x >= b.x - pad && x <= b.x + b.w + pad && y >= b.y - pad && y <= b.y + b.h + pad);
+  return hit ? { routeId: hit.routeId, ax: hit.ax, ay: hit.ay } : null;
+}
+
+/** Move a route's name label to the point of the route nearest to (x, y) in the export's 3D image. */
+function moveLabel(routeId: string, x: number, y: number): void {
+  const route = routes.find((r) => r.id === routeId);
+  if (!route || !exportLabels) return;
+  const { camera: cam, width, height } = exportLabels;
+  const samples = routeData(route).samples.filter((s) => s.height !== null);
+  let best = Infinity;
+  let index = 0;
+  const v = new THREE.Vector3();
+  samples.forEach((s, i) => {
+    v.set(s.x, s.height!, s.z).project(cam);
+    if (v.z > 1) return;
+    const d = Math.hypot((v.x + 1) * width / 2 - x, (1 - v.y) * height / 2 - y);
+    if (d < best) { best = d; index = i; }
+  });
+  route.labelAt = samples.length > 1 ? index / (samples.length - 1) : 0;
+}
+
+/** Visible start/end samples of a route, or null if it has no profile. */
+function routeEnds(route: Route): [Sample, Sample] | null {
+  const samples = scan ? routeData(route).samples.filter((s) => s.height !== null) : [];
+  return samples.length > 1 ? [samples[0], samples[samples.length - 1]] : null;
+}
+
+/** Start/end markers of a route: plain dots, "Start"/"Ende" labels, or the route name at the start. */
+function drawRouteEnds(ctx: CanvasRenderingContext2D, cam: THREE.Camera, width: number, height: number, k: number, route: Route, labels: 'dots' | 'start-end' | 'name'): void {
+  const ends = routeEnds(route);
+  if (!ends) return;
+  const project = (sample: Sample) => {
+    const p = new THREE.Vector3(sample.x, sample.height!, sample.z).project(cam);
+    if (p.z > 1 || Math.abs(p.x) > 1.05 || Math.abs(p.y) > 1.05) return null;
+    return { x: (p.x + 1) * width / 2, y: (1 - p.y) * height / 2 };
+  };
+  const dot = (x: number, y: number, r: number) => {
+    ctx.fillStyle = route.color;
+    ctx.beginPath(); ctx.arc(x, y, r * k, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = (r > 4 ? 2 : 1.5) * k; ctx.stroke();
+  };
+  const pill = (x: number, y: number, text: string, accent: boolean) => {
+    ctx.font = `600 ${Math.round(14 * k)}px system-ui, sans-serif`;
+    const w = ctx.measureText(text).width + (accent ? 24 : 16) * k;
+    const h = 24 * k;
+    const left = x - w / 2;
+    ctx.fillStyle = '#10242b';
+    ctx.globalAlpha = 0.85;
+    ctx.fillRect(left, y - h - 12 * k, w, h);
+    ctx.globalAlpha = 1;
+    if (accent) { ctx.fillStyle = route.color; ctx.fillRect(left, y - h - 12 * k, 5 * k, h); }
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, x + (accent ? 3 * k : 0), y - h / 2 - 12 * k);
+    return { x: left, y: y - h - 12 * k, w, h };
+  };
+  const start = project(ends[0]);
+  const end = project(ends[1]);
+  if (labels === 'dots') {
+    if (start) dot(start.x, start.y, 4);
+    if (end) dot(end.x, end.y, 4);
+  } else if (labels === 'start-end') {
+    if (start) { pill(start.x, start.y, 'Start · 0,00 m', false); dot(start.x, start.y, 6); }
+    if (end) { pill(end.x, end.y, `Ende · ${formatMetres(ends[1].distance)}`, false); dot(end.x, end.y, 6); }
+  } else {
+    if (end) dot(end.x, end.y, 4);
+    if (start) dot(start.x, start.y, 6);
+    // The name can sit anywhere along the route (dragged in the export preview).
+    const visible = routeData(route).samples.filter((s) => s.height !== null);
+    const at = project(visible[Math.round((route.labelAt ?? 0) * (visible.length - 1))]);
+    if (at) {
+      const box = pill(at.x, at.y, route.name, true);
+      if ((route.labelAt ?? 0) > 0) dot(at.x, at.y, 4);
+      exportLabels?.hits.push({ routeId: route.id, x: box.x, y: box.y, w: box.w, h: box.h, ax: at.x, ay: at.y });
+    }
+  }
+}
+
+/** Legend of all routes with their lengths, bottom left of the 3D view. */
+function drawRouteLegend(ctx: CanvasRenderingContext2D, height: number, k: number): void {
+  const rows = routes.map((r) => ({ route: r, ends: routeEnds(r) })).filter((row) => row.ends);
+  if (!rows.length) return;
+  const pad = 12 * k;
+  const line = 22 * k;
+  ctx.font = `600 ${Math.round(13 * k)}px system-ui, sans-serif`;
+  const texts = rows.map((row) => `${row.route.name}  ·  ${formatMetres(row.ends![1].distance)}`);
+  const w = Math.max(...texts.map((t) => ctx.measureText(t).width)) + 46 * k;
+  const h = rows.length * line + 2 * pad - 4 * k + 20 * k;
+  const x = 14 * k;
+  const y = height - h - 14 * k;
+  ctx.fillStyle = 'rgba(255,255,255,0.92)';
+  ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = '#4f6a73';
+  ctx.font = `700 ${Math.round(11 * k)}px system-ui, sans-serif`;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('ROUTENÜBERSICHT', x + pad, y + pad + 6 * k);
+  ctx.font = `600 ${Math.round(13 * k)}px system-ui, sans-serif`;
+  rows.forEach((row, i) => {
+    const cy = y + pad + 20 * k + i * line + line / 2;
+    ctx.fillStyle = row.route.color;
+    ctx.fillRect(x + pad, cy - 2.5 * k, 20 * k, 5 * k);
+    ctx.fillStyle = '#10242b';
+    ctx.fillText(texts[i], x + pad + 28 * k, cy);
+  });
+}
+
+/** Camera for the export's top-view overview: the saved setting, else the route with surroundings, else the scan. */
+function createTopCamera(aspect: number, setting: TopViewSetting | null = topView): { camera: THREE.PerspectiveCamera; target: THREE.Vector3 } {
+  if (setting && scan) {
+    const cam = camera.clone();
+    const groundY = scan.bounds.getCenter(new THREE.Vector3()).y;
+    const target = new THREE.Vector3(setting.x, groundY, setting.z);
+    cam.up.set(0, 1, 0);
+    cam.position.set(setting.x, groundY + setting.height, setting.z + setting.height * 0.0005);
+    cam.lookAt(target);
+    cam.near = Math.max(setting.height / 10000, 0.001);
+    cam.far = setting.height * 20 + scan.bounds.getSize(new THREE.Vector3()).length();
+    cam.aspect = aspect;
+    cam.updateProjectionMatrix();
+    return { camera: cam, target };
+  }
+  const route = activeRoute();
+  const hasRoute = !!route && routeData(route).samples.length > 1;
+  const cam = topCamera(aspect, !hasRoute, hasRoute ? 2 : 1.05);
+  return { camera: cam, target: cam.userData.target as THREE.Vector3 };
+}
+
+const topViewDialog = new TopViewDialog({
+  cameraFor: (setting, aspect) => createTopCamera(aspect, setting),
+  capture: (width, height, cam) => captureTop(width, height, cam, Math.max(1, width / 600)),
+  current: () => topView,
+  save: (setting) => { topView = { ...setting }; setStatus('Draufsicht für den Export gespeichert. Speichere das Projekt, um sie zu behalten.'); },
+});
+on('top-view-setup', () => topViewDialog.open());
+
+/** Top-down overview, used as an inset in the export. */
+function captureTop(width: number, height: number, cam: THREE.PerspectiveCamera, k: number, mode: ExportRoutes = 'active'): HTMLCanvasElement {
+  const out = capture3DPlain(width, height, cam, () => setLineWidthScale(0.8), mode);
+  const ctx = out.getContext('2d')!;
+  for (const route of mode === 'all' ? routes : [activeRoute()].filter((r): r is Route => !!r)) drawRouteEnds(ctx, cam, width, height, k, route, 'dots');
+  return out;
+}
+
+/**
+ * Render the scene from `cam` without labels or route points. 'active' shows only the profiled route,
+ * 'all' every route (hidden ones included) in the same line style.
+ */
+function capture3DPlain(width: number, height: number, cam: THREE.PerspectiveCamera, prepare: () => void, mode: ExportRoutes = 'active'): HTMLCanvasElement {
+  const size = renderer.getSize(new THREE.Vector2());
+  const ratio = renderer.getPixelRatio();
+  const hoverVisible = hoverMarker.visible;
+  hoverMarker.visible = false;
+  // Route selection for the image; hidden routes get their lines built temporarily for the overview.
+  const savedVisibility = routes.map((r) => r.visible);
+  if (mode === 'all' && routes.some((r) => !r.visible)) { routes.forEach((r) => { r.visible = true; }); refreshGraphics(); }
+  const savedGroups = [...graphics.entries()].map(([id, gfx]) => ({ gfx, visible: gfx.group.visible, id }));
+  const savedLines: { material: LineMaterial; base: number; opacity: number }[] = [];
+  for (const { gfx, id } of savedGroups) {
+    gfx.group.visible = mode === 'all' || id === activeId;
+    if (mode === 'all' && gfx.line) {
+      const material = gfx.line.material as LineMaterial;
+      savedLines.push({ material, base: material.userData.base as number, opacity: material.opacity });
+      material.userData.base = 4;
+      material.opacity = 1;
+    }
+  }
+  const restoreRoutes = () => {
+    for (const { gfx, visible } of savedGroups) gfx.group.visible = visible;
+    for (const { material, base, opacity } of savedLines) { material.userData.base = base; material.opacity = opacity; }
+    if (routes.some((r, i) => r.visible !== savedVisibility[i])) { routes.forEach((r, i) => { r.visible = savedVisibility[i]; }); refreshGraphics(); }
+  };
+  const markers = [...graphics.values()].flatMap((gfx) => gfx.markers);
+  markers.forEach((sprite) => { sprite.visible = false; });
+  prepare();
+  renderer.setPixelRatio(1);
+  renderer.setSize(width, height, false);
+  cam.aspect = width / height;
+  cam.updateProjectionMatrix();
+  const out = document.createElement('canvas');
+  out.width = width;
+  out.height = height;
+  try {
+    renderer.render(scene, cam);
+    out.getContext('2d')!.drawImage(renderer.domElement, 0, 0);
+  } finally {
+    renderer.setPixelRatio(ratio);
+    renderer.setSize(size.x, size.y, false);
+    hoverMarker.visible = hoverVisible;
+    markers.forEach((sprite) => { sprite.visible = true; });
+    restoreRoutes();
+    setLineWidthScale(1);
+    renderer.render(scene, camera);
+  }
+  return out;
+}
+
+const exportDialog = new ExportDialog({
+  viewportAspect: () => viewport.clientHeight / Math.max(viewport.clientWidth, 1),
+  profileAspect: () => chart.aspect(),
+  createCamera: createExportCamera,
+  capture3D,
+  createTopCamera,
+  captureTop,
+  labelHit,
+  moveLabel,
+  defaultInsetShape: () => topView?.shape ?? null,
+  site: () => ({ ...site }),
+  setSite: (next) => { site = { ...next }; },
+  profileView: (choice) => (choice === 'current' ? chart.getViewRect() : null) ?? 'fit',
+  renderProfile: (ctx, width, height, k, view, textScale) => chart.renderTo(ctx, width, height, k, view, textScale),
+  info: () => {
+    const route = activeRoute();
+    const samples = route ? routeData(route).samples : [];
+    const lines: string[] = [];
+    if (route && samples.length) {
+      lines.push(`${route.name} · route length ${formatMetres(samples[samples.length - 1].distance)} (horizontal) · zero at local height ${zero.toFixed(2)} m · sampled every ${routeData(route).effectiveSpacing.toFixed(2)} m`);
+      if (route.selected.length === 2) {
+        const value = measure(samples, route.selected[0], route.selected[1]);
+        lines.push(value
+          ? `A–B: ${value.horizontal.toFixed(2)} m horizontal · Δh ${value.height >= 0 ? '+' : ''}${value.height.toFixed(2)} m · surface ${value.surface.toFixed(2)} m · gradient ${value.gradient === null ? '—' : value.gradient.toFixed(1) + ' %'}`
+          : 'A–B measurement unavailable across a scan gap');
+      }
+    }
+    return {
+      title: route ? route.name : 'Höhenprofil',
+      fileName: route?.name.trim() || 'Höhenprofil',
+      lines,
+      routes: routes.filter((r) => r.visible).map((r) => ({ name: r.name, color: r.color, active: r.id === activeId })),
+    };
+  },
+});
+on('export', () => exportDialog.open());
+
+// ---------------------------------------------------------------- render loop
+
+new ResizeObserver(() => {
+  const width = viewport.clientWidth;
+  const height = viewport.clientHeight;
+  if (!width || !height) return;
+  camera.aspect = width / height;
+  camera.updateProjectionMatrix();
+  renderer.setSize(width, height);
+}).observe(viewport);
+
+function animate(): void {
+  controls.update();
+  for (const gfx of graphics.values()) for (const sprite of gfx.markers) sprite.scale.setScalar(spriteScale(sprite.userData.px as number));
+  hoverMarker.scale.setScalar(spriteScale(hoverMarker.userData.px as number));
+  renderer.render(scene, camera);
+  requestAnimationFrame(animate);
+}
+renderRouteList();
+updateUI();
+animate();

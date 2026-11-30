@@ -1,0 +1,260 @@
+import { CatmullRomCurve3, Vector3 } from 'three';
+
+export interface Point2 {
+  x: number;
+  z: number;
+}
+
+export interface Sample extends Point2 {
+  distance: number;
+  height: number | null;
+}
+
+export interface Measurement {
+  horizontal: number;
+  height: number;
+  surface: number;
+  gradient: number | null;
+}
+
+/** A point in profile space: horizontal distance along the route and absolute model height (m). */
+export interface ProfilePoint {
+  d: number;
+  h: number;
+}
+
+export type DimensionKind = 'aligned' | 'horizontal' | 'vertical' | 'height';
+export const DIMENSION_KINDS: DimensionKind[] = ['aligned', 'horizontal', 'vertical', 'height'];
+
+/**
+ * A SketchUp-style dimension: measured between a and b, with the dimension line passing through `at`.
+ * A 'height' dimension is a level marker at `a` (b equals a) with its label at `at`.
+ */
+export interface Dimension {
+  id: string;
+  kind: DimensionKind;
+  a: ProfilePoint;
+  b: ProfilePoint;
+  at: ProfilePoint;
+  hidden?: boolean;
+  /** Ties the dimension to places on the terrain so it follows the route when the route is edited. */
+  anchors?: DimensionAnchors;
+}
+
+/**
+ * A place on the terrain (x/z) plus how high the point sits above the terrain there.
+ * `dh` is null when the point was not over a scanned surface; then `h` is kept as an absolute height.
+ */
+export interface Anchor {
+  x: number;
+  z: number;
+  dh: number | null;
+  h: number;
+}
+
+export interface DimensionAnchors {
+  a: Anchor;
+  b: Anchor;
+  /** Dimension line / label position relative to point a. */
+  at: { dd: number; dh: number };
+}
+
+export interface DimensionGeometry {
+  start: ProfilePoint;
+  end: ProfilePoint;
+  value: number;
+}
+
+function curveFor(points: Point2[]): CatmullRomCurve3 {
+  return new CatmullRomCurve3(points.map((p) => new Vector3(p.x, 0, p.z)), false, 'centripetal');
+}
+
+export function sampleRoute(
+  points: Point2[],
+  spacing: number,
+  heightAt: (x: number, z: number) => number | null,
+  maxSamples = 20000,
+): { samples: Sample[]; limited: boolean; spacing: number } {
+  if (points.length < 2) return { samples: [], limited: false, spacing: 0 };
+  if (!Number.isFinite(spacing) || spacing <= 0) throw new Error('Sampling spacing must be greater than zero.');
+  const curve = curveFor(points);
+  curve.arcLengthDivisions = Math.max(1000, points.length * 100);
+  const length = curve.getLength();
+  if (length < 1e-8) return { samples: [], limited: false, spacing: 0 };
+  const required = Math.ceil(length / spacing) + 1;
+  const count = Math.min(required, maxSamples);
+  const result: Sample[] = [];
+  let distance = 0;
+  for (let i = 0; i < count; i++) {
+    const p = curve.getPointAt(i / (count - 1));
+    if (i > 0) distance += Math.hypot(p.x - result[i - 1].x, p.z - result[i - 1].z);
+    result.push({ x: p.x, z: p.z, distance, height: heightAt(p.x, p.z) });
+  }
+  return { samples: result, limited: required > maxSamples, spacing: length / (count - 1) };
+}
+
+/** Approximate distance along the spline at which each control point lies. */
+export function controlPointDistances(points: Point2[]): number[] {
+  if (points.length < 2) return points.map(() => 0);
+  const per = 100;
+  const lengths = curveFor(points).getLengths((points.length - 1) * per);
+  return points.map((_, index) => lengths[index * per]);
+}
+
+/** Index at which a new control point should be inserted for a position `distance` along the route. */
+export function insertionIndex(controlDistances: number[], distance: number): number {
+  const n = controlDistances.length;
+  if (n < 2) return n;
+  for (let k = 1; k < n; k++) if (distance <= controlDistances[k]) return k;
+  return n - 1;
+}
+
+export function measure(samples: Sample[], first: number, second: number): Measurement | null {
+  const lo = Math.min(first, second);
+  const hi = Math.max(first, second);
+  if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo < 0 || hi >= samples.length) return null;
+  const a = samples[first];
+  const b = samples[second];
+  if (a.height === null || b.height === null) return null;
+  let surface = 0;
+  for (let i = lo + 1; i <= hi; i++) {
+    const previous = samples[i - 1];
+    const current = samples[i];
+    if (previous.height === null || current.height === null) return null;
+    surface += Math.hypot(current.distance - previous.distance, current.height - previous.height);
+  }
+  const horizontal = Math.abs(b.distance - a.distance);
+  const height = b.height - a.height;
+  return { horizontal, height, surface, gradient: horizontal > 1e-9 ? 100 * height / horizontal : null };
+}
+
+/** Position on the route at a given distance, interpolated between samples. */
+export function locateOnSamples(samples: Sample[], distance: number): { x: number; z: number; height: number | null } {
+  const n = samples.length;
+  if (!n) return { x: 0, z: 0, height: null };
+  if (distance <= samples[0].distance) return { x: samples[0].x, z: samples[0].z, height: samples[0].height };
+  if (distance >= samples[n - 1].distance) return { x: samples[n - 1].x, z: samples[n - 1].z, height: samples[n - 1].height };
+  let low = 1;
+  let high = n - 1;
+  while (low < high) { const mid = (low + high) >> 1; if (samples[mid].distance < distance) low = mid + 1; else high = mid; }
+  const p = samples[low - 1];
+  const q = samples[low];
+  const t = (distance - p.distance) / Math.max(q.distance - p.distance, 1e-12);
+  const height = p.height !== null && q.height !== null ? p.height + t * (q.height - p.height) : t < 0.5 ? p.height ?? q.height : q.height ?? p.height;
+  return { x: p.x + t * (q.x - p.x), z: p.z + t * (q.z - p.z), height };
+}
+
+export function anchorPoint(samples: Sample[], point: ProfilePoint): Anchor {
+  const at = locateOnSamples(samples, point.d);
+  return { x: at.x, z: at.z, dh: at.height === null ? null : point.h - at.height, h: point.h };
+}
+
+/**
+ * Find an anchored place on a (possibly edited) route. Where the route passes close to the
+ * place several times, the pass nearest to the previous distance wins.
+ */
+export function resolveAnchor(samples: Sample[], anchor: Anchor, previousDistance: number): ProfilePoint {
+  if (samples.length < 2) return { d: previousDistance, h: anchor.h };
+  const candidates: { distanceSq: number; d: number; height: number | null }[] = [];
+  let best = Infinity;
+  for (let i = 1; i < samples.length; i++) {
+    const p = samples[i - 1];
+    const q = samples[i];
+    const dx = q.x - p.x;
+    const dz = q.z - p.z;
+    const lengthSq = dx * dx + dz * dz;
+    const t = lengthSq < 1e-12 ? 0 : Math.max(0, Math.min(1, ((anchor.x - p.x) * dx + (anchor.z - p.z) * dz) / lengthSq));
+    const ex = p.x + t * dx - anchor.x;
+    const ez = p.z + t * dz - anchor.z;
+    const distanceSq = ex * ex + ez * ez;
+    const height = p.height !== null && q.height !== null ? p.height + t * (q.height - p.height) : (t < 0.5 ? p.height ?? q.height : q.height ?? p.height);
+    candidates.push({ distanceSq, d: p.distance + t * (q.distance - p.distance), height });
+    best = Math.min(best, distanceSq);
+  }
+  // Each pass of the route near the place forms a local minimum; compare passes, not neighbouring segments.
+  const limit = (Math.sqrt(best) + 0.25) ** 2;
+  let chosen = candidates[0];
+  let chosenGap = Infinity;
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (c.distanceSq > limit) continue;
+    if (i > 0 && candidates[i - 1].distanceSq < c.distanceSq) continue;
+    if (i < candidates.length - 1 && candidates[i + 1].distanceSq < c.distanceSq) continue;
+    const gap = Math.abs(c.d - previousDistance);
+    if (gap < chosenGap) { chosen = c; chosenGap = gap; }
+  }
+  const h = anchor.dh === null || chosen.height === null ? anchor.h : chosen.height + anchor.dh;
+  return { d: chosen.d, h };
+}
+
+/** Record where a dimension sits on the terrain, based on the samples it was drawn on. */
+export function anchorDimension(samples: Sample[], dim: Dimension): Dimension {
+  if (!samples.length) return dim;
+  const a = anchorPoint(samples, dim.a);
+  return {
+    ...dim,
+    anchors: { a, b: dim.kind === 'height' ? a : anchorPoint(samples, dim.b), at: { dd: dim.at.d - dim.a.d, dh: dim.at.h - dim.a.h } },
+  };
+}
+
+/** Move a dimension to follow its anchors on new samples of the route. */
+export function reanchorDimension(samples: Sample[], dim: Dimension): Dimension {
+  const anchors = dim.anchors;
+  if (!anchors || samples.length < 2) return dim;
+  const a = resolveAnchor(samples, anchors.a, dim.a.d);
+  const b = dim.kind === 'height' ? a : resolveAnchor(samples, anchors.b, dim.b.d);
+  return { ...dim, a, b, at: { d: a.d + anchors.at.dd, h: a.h + anchors.at.dh } };
+}
+
+export function dimensionGeometry(dim: Dimension): DimensionGeometry {
+  const { a, b, at } = dim;
+  if (dim.kind === 'height') {
+    return { start: { ...a }, end: { ...at }, value: a.h };
+  }
+  if (dim.kind === 'horizontal') {
+    return { start: { d: a.d, h: at.h }, end: { d: b.d, h: at.h }, value: Math.abs(b.d - a.d) };
+  }
+  if (dim.kind === 'vertical') {
+    return { start: { d: at.d, h: a.h }, end: { d: at.d, h: b.h }, value: Math.abs(b.h - a.h) };
+  }
+  const dx = b.d - a.d;
+  const dy = b.h - a.h;
+  const length = Math.hypot(dx, dy);
+  if (length < 1e-9) return { start: { ...a }, end: { ...b }, value: 0 };
+  const nx = -dy / length;
+  const ny = dx / length;
+  const offset = (at.d - a.d) * nx + (at.h - a.h) * ny;
+  return {
+    start: { d: a.d + nx * offset, h: a.h + ny * offset },
+    end: { d: b.d + nx * offset, h: b.h + ny * offset },
+    value: length,
+  };
+}
+
+export function niceStep(minimum: number): number {
+  if (!(minimum > 0)) return 1;
+  const power = 10 ** Math.floor(Math.log10(minimum));
+  const fraction = minimum / power;
+  return (fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 5 ? 5 : 10) * power;
+}
+
+function smallerNice(step: number): number {
+  const power = 10 ** Math.floor(Math.log10(step) + 1e-9);
+  const fraction = Math.round(step / power);
+  return fraction >= 5 ? 2 * power : fraction >= 2 ? power : power / 2;
+}
+
+/**
+ * Major (labelled) and minor grid steps in metres for a scale in pixels per metre.
+ * The minor grid is never finer than `finest` (10 cm by default) and always divides the major step.
+ */
+export function gridSteps(pixelsPerMetre: number, majorPixels = 80, minorPixels = 12, finest = 0.1): { major: number; minor: number } {
+  const major = Math.max(niceStep(majorPixels / pixelsPerMetre), finest);
+  let minor = Math.min(Math.max(niceStep(minorPixels / pixelsPerMetre), finest), major);
+  while (minor > finest + 1e-12 && Math.abs(major / minor - Math.round(major / minor)) > 1e-6) minor = smallerNice(minor);
+  return { major, minor: Math.max(minor, finest) };
+}
+
+export function fitScale(width: number, height: number, distance: number, minHeight: number, maxHeight: number): number {
+  return Math.min(width / Math.max(distance, 1), height / Math.max(maxHeight - minHeight, 1));
+}

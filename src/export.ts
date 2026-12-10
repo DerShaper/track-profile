@@ -8,7 +8,7 @@ export const INSET_ASPECTS = { '3:4': 3 / 4, '4:3': 4 / 3, '1:1': 1 } as const;
 export type InsetShape = keyof typeof INSET_ASPECTS;
 
 /** Facility name, address and scan date (ISO yyyy-mm-dd) shown under the title. */
-export interface SiteInfo { name: string; address: string; scanDate: string }
+export interface SiteInfo { name: string; address: string; scanDate: string; showScanDate?: boolean }
 
 function formatScanDate(iso: string): string {
   const date = new Date(`${iso}T00:00:00`);
@@ -63,6 +63,7 @@ interface Options {
   siteName: string;
   address: string;
   scanDate: string;
+  showScanDate: boolean;
   format: keyof typeof FORMATS;
   profile: ProfileChoice;
   width: number;
@@ -147,8 +148,9 @@ export class ExportDialog {
               <label class="opt"><span>Titel</span><input name="title" type="text"></label>
               <div class="opt-pair">
                 <label class="opt"><span>Anlage</span><input name="siteName" type="text" placeholder="z. B. Pumptrack Pörnbach"></label>
-                <label class="opt"><span>Scan-Datum</span><input name="scanDate" type="date"></label>
+                <label class="opt"><span>Scan-Datum</span><input name="scanDate" type="date" disabled></label>
               </div>
+              <label class="check"><input name="showScanDate" type="checkbox"> Stand des Scans angeben</label>
               <label class="opt"><span>Adresse</span><input name="address" type="text" placeholder="z. B. Raiffeisenstraße, 85309 Pörnbach"></label>
             </fieldset>
             <fieldset data-for3d>
@@ -185,9 +187,10 @@ export class ExportDialog {
       if (name === 'title') this.titleTouched = true;
       if (name === 'camera') this.resetCamera();
       if (name === 'insetShape') this.resetInsetCamera();
-      if (name === 'siteName' || name === 'address' || name === 'scanDate') {
+      if (name === 'siteName' || name === 'address' || name === 'scanDate' || name === 'showScanDate') {
         const o = this.options();
-        this.source.setSite({ name: o.siteName, address: o.address, scanDate: o.scanDate });
+        this.syncScanDate();
+        this.source.setSite({ name: o.siteName, address: o.address, scanDate: o.scanDate, showScanDate: o.showScanDate });
       }
       if (name === 'profile') this.profileView = this.source.profileView(this.options().profile);
       this.schedule();
@@ -252,6 +255,8 @@ export class ExportDialog {
     (this.form().elements.namedItem('siteName') as HTMLInputElement).value = site.name;
     (this.form().elements.namedItem('scanDate') as HTMLInputElement).value = site.scanDate;
     (this.form().elements.namedItem('address') as HTMLInputElement).value = site.address;
+    (this.form().elements.namedItem('showScanDate') as HTMLInputElement).checked = !!site.showScanDate;
+    this.syncScanDate();
     const shape = this.source.defaultInsetShape();
     if (shape) (this.form().elements.namedItem('insetShape') as HTMLSelectElement).value = shape;
     this.root.hidden = false;
@@ -275,6 +280,12 @@ export class ExportDialog {
     this.frame = 0;
   }
 
+  /** The date field is only editable when the scan date is to be shown. */
+  private syncScanDate(): void {
+    const el = this.form().elements;
+    (el.namedItem('scanDate') as HTMLInputElement).disabled = !(el.namedItem('showScanDate') as HTMLInputElement).checked;
+  }
+
   private form(): HTMLFormElement {
     return this.root.querySelector('[data-form]') as HTMLFormElement;
   }
@@ -293,6 +304,7 @@ export class ExportDialog {
       siteName: value('siteName').trim(),
       address: value('address').trim(),
       scanDate: value('scanDate'),
+      showScanDate: checked('showScanDate'),
       format: value('format') as Options['format'],
       profile: value('profile') as ProfileChoice,
       width: Number(value('width')),
@@ -441,7 +453,7 @@ export class ExportDialog {
     const gap = Math.round(18 * k);
     const titleSize = Math.round(30 * k);
     const subtitleSize = Math.round(16 * k);
-    const subtitle = [o.siteName, o.address, o.scanDate ? `Stand des Scans ${formatScanDate(o.scanDate)}` : ''].filter(Boolean).join('  ·  ');
+    const subtitle = [o.siteName, o.address, o.showScanDate && o.scanDate ? `Stand des Scans ${formatScanDate(o.scanDate)}` : ''].filter(Boolean).join('  ·  ');
     const titleBlock = titleSize + (subtitle ? Math.round(8 * k) + subtitleSize : 0);
     // The logo spans from the top of the title's capitals to the baseline of the line below it.
     const logoTop = 0.14 * titleSize;

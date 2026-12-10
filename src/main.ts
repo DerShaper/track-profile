@@ -15,12 +15,15 @@ import {
 } from './profile';
 import { disposeScan, loadScan, type Scan } from './scan';
 import { canPickFiles, pickScanFiles, readRemembered, rememberedScan, rememberScan } from './scanStore';
+import { AreaTool, parseAreas, parseFactors, type Area, type AreaProject } from './areas';
+import type { EarthFactors } from './volume';
 import { devSessionEnabled, loadDevScan, loadDevState, saveDevScan, saveDevState } from './devSession';
 
 // ---------------------------------------------------------------- layout
 
 const ICON_EYE = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>';
 const ICON_EYE_OFF = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3l18 18M10.6 5.1A10.8 10.8 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-3.2 4.1M6.6 6.6A17 17 0 0 0 2 12s3.6 7 10 7a10 10 0 0 0 5.4-1.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>';
+const ICON_COPY = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>';
 const ICON_TRASH = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>';
 
 // Browser tab icon: the RTC app icon.
@@ -68,6 +71,12 @@ app.innerHTML = `
           <p>Misst horizontale Distanz, Höhenunterschied, Oberflächenlänge und Steigung entlang der Route.</p>
           <div id="measurement" class="hint">Keine Punkte gewählt.</div>
         </div>
+        <div class="section"><h2>05 · Volumen</h2>
+          <div id="area-list" class="route-list"></div>
+          <div id="area-details"></div>
+          <div class="row"><button id="add-area" class="wide" disabled>＋ Fläche zeichnen</button><button id="cancel-area" hidden>Abbrechen</button></div>
+          <p>Fläche um einen oder mehrere Hügel zeichnen: Klick setzt Eckpunkte, Klick auf den ersten Punkt, Doppelklick oder Enter schließt. Berechnet wird die Erde über der Basis. Ausgewählte Fläche: Eckpunkte ziehen verschiebt, Rechtsklick löscht.</p>
+        </div>
         <div class="hint">Abgetastet wird die oberste Oberfläche des Scans, also auch Bäume oder Objekte. Maßstab und Genauigkeit hängen vom Scan ab.</div>
       </aside>
       <main class="main">
@@ -93,7 +102,7 @@ app.innerHTML = `
         <div class="splitter" id="splitter" role="separator" aria-orientation="horizontal" aria-label="Trennlinie zwischen 3D-Ansicht und Höhenprofil verschieben" tabindex="0" title="Ziehen zum Verschieben · Doppelklick: Standard"></div>
         <section class="profile">
           <div class="profile-header">
-            <div><h2>Höhenprofil <span id="profile-route" class="route-chip"></span></h2><p>Horizontale Distanz und relative Höhe · Maßstab 1:1</p></div>
+            <div><h2><button id="profile-toggle" class="collapse-toggle" aria-expanded="true" title="Höhenprofil einklappen"><span class="chevron">▾</span></button>Höhenprofil <span id="profile-route" class="route-chip"></span></h2><p>Horizontale Distanz und relative Höhe · Maßstab 1:1</p></div>
             <div class="row">
               <button id="dim-tool" disabled title="Bemaßung zeichnen (D)">⟷ Bemaßen</button>
               <select id="dim-kind" title="Bemaßungsart"><option value="aligned">Ausgerichtet</option><option value="horizontal">Horizontal</option><option value="vertical">Vertikal</option><option value="height">Höhenkote</option></select>
@@ -137,7 +146,7 @@ document.querySelectorAll<HTMLElement>('.sidebar .section').forEach((section, in
   const splitter = document.getElementById('splitter')!;
   const key = 'track-profile-split';
   const MIN_VIEW = 160;
-  const MIN_PROFILE = 200;
+  const MIN_PROFILE = 150;
   const clamp = (h: number) => Math.round(Math.max(MIN_PROFILE, Math.min(h, main.clientHeight - MIN_VIEW - splitter.offsetHeight)));
   const apply = (h: number | null) => {
     if (h === null) main.style.removeProperty('--profile-h');
@@ -149,10 +158,24 @@ document.querySelectorAll<HTMLElement>('.sidebar .section').forEach((section, in
   try { const v = Number(localStorage.getItem(key)); if (v > 0) stored = v; } catch { /* storage unavailable */ }
   apply(stored);
 
+  // Collapse the profile to its title bar with the arrow in the header.
+  const toggle = document.getElementById('profile-toggle')!;
+  const collapseKey = 'track-profile-profile-collapsed';
+  const setCollapsed = (collapsed: boolean) => {
+    main.classList.toggle('profile-collapsed', collapsed);
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.title = collapsed ? 'Höhenprofil aufklappen' : 'Höhenprofil einklappen';
+    try { localStorage.setItem(collapseKey, collapsed ? '1' : '0'); } catch { /* storage unavailable */ }
+  };
+  try { setCollapsed(localStorage.getItem(collapseKey) === '1'); } catch { setCollapsed(false); }
+  toggle.addEventListener('click', () => setCollapsed(!main.classList.contains('profile-collapsed')));
+
   let dragOffset = 0;
   splitter.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    // Dragging the divider of a collapsed profile opens it again.
+    if (main.classList.contains('profile-collapsed')) setCollapsed(false);
     splitter.setPointerCapture(event.pointerId);
     splitter.classList.add('dragging');
     // Distance from the pointer to the top edge of the profile, so the divider does not jump.
@@ -171,11 +194,12 @@ document.querySelectorAll<HTMLElement>('.sidebar .section').forEach((section, in
   };
   splitter.addEventListener('pointerup', end);
   splitter.addEventListener('pointercancel', end);
-  splitter.addEventListener('dblclick', () => { stored = null; apply(null); store(null); });
+  splitter.addEventListener('dblclick', () => { setCollapsed(false); stored = null; apply(null); store(null); });
   splitter.addEventListener('keydown', (event) => {
     const step = event.shiftKey ? 80 : 20;
     if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
     event.preventDefault();
+    if (main.classList.contains('profile-collapsed')) setCollapsed(false);
     stored = clamp(current() + (event.key === 'ArrowUp' ? step : -step));
     apply(stored);
     store(stored);
@@ -230,6 +254,8 @@ controls.enableDamping = true;
 controls.zoomToCursor = true;
 const routesRoot = new THREE.Group();
 scene.add(routesRoot);
+const areasRoot = new THREE.Group();
+scene.add(areasRoot);
 const raycaster = new THREE.Raycaster();
 
 function circleTexture(): THREE.Texture {
@@ -280,7 +306,7 @@ interface Route {
 }
 interface RouteData { rev: number; spacing: number; maxSamples: number; samples: Sample[]; limited: boolean; effectiveSpacing: number; heights: (number | null)[] }
 interface RouteGraphics { key: string; group: THREE.Group; line: LineSegments2 | null; band: THREE.Mesh | null; markers: THREE.Sprite[]; material: THREE.SpriteMaterial }
-type Snapshot = { routes: Omit<Route, 'rev'>[]; activeId: string | null };
+type Snapshot = { routes: Omit<Route, 'rev'>[]; activeId: string | null; areas: Area[] };
 
 let scan: Scan | null = null;
 let routes: Route[] = [];
@@ -319,6 +345,19 @@ const graphics = new Map<string, RouteGraphics>();
 const PREVIEW_SAMPLES = 2500;
 const FULL_SAMPLES = 20000;
 
+const areaTool = new AreaTool({
+  root: areasRoot,
+  scan: () => scan,
+  zero: () => zero,
+  pickGround: (x, y) => pickGround(x, y),
+  toScreen: (x, y, z) => toScreen(x, y, z),
+  remember: () => remember(),
+  changed: () => updateUI(),
+  setStatus: (message, level) => setStatus(message, level),
+  spriteMaterial,
+  selectedMaterial,
+});
+
 const activeRoute = (): Route | null => routes.find((r) => r.id === activeId) ?? null;
 const bump = (route: Route) => { route.rev = ++revCounter; };
 const newId = () => `route-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -349,6 +388,7 @@ function routeData(route: Route, preview = false): RouteData {
 function snapshot(): Snapshot {
   return {
     activeId,
+    areas: areaTool.snapshot(),
     routes: routes.map((r) => ({
       id: r.id, name: r.name, color: r.color, visible: r.visible, labelAt: r.labelAt, width: r.width,
       points: r.points.map((p) => ({ ...p })),
@@ -529,6 +569,7 @@ function renderRouteList(): void {
       </div>
       <label class="route-width" title="Routenbreite in Metern (0 = keine Fläche)"><input type="number" min="0" max="100" step="0.1" value="${route.width || ''}" placeholder="0" data-action="width" aria-label="Routenbreite in Metern"><span>m</span></label>
       <button class="icon-button" data-action="visible" title="Route ${route.visible ? 'ausblenden' : 'einblenden'}">${route.visible ? ICON_EYE : ICON_EYE_OFF}</button>
+      <button class="icon-button" data-action="duplicate" title="Route duplizieren">${ICON_COPY}</button>
       <button class="icon-button" data-action="delete" title="Route löschen">${ICON_TRASH}</button>
     </div>`).join('') : '<div class="hint">Noch keine Routen.</div>';
 }
@@ -543,6 +584,20 @@ routeList.addEventListener('click', (event) => {
     if (action === 'visible') {
       route.visible = !route.visible;
       if (!route.visible && route.id === activeId) selectedPoint = null;
+    } else if (action === 'duplicate') {
+      remember();
+      const copy = createRoute(`${route.name} (Kopie)`);
+      Object.assign(copy, {
+        visible: true, width: route.width, labelAt: route.labelAt,
+        points: route.points.map((p) => ({ ...p })),
+        dimensions: route.dimensions.map((d) => ({ ...structuredClone(d), id: `dim-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}` })),
+      });
+      routes.splice(routes.indexOf(route) + 1, 0, copy);
+      setActive(copy.id, false);
+      setStatus(`„${route.name}“ dupliziert.`);
+      refreshAll();
+      routeList.querySelector<HTMLInputElement>(`[data-id="${copy.id}"] .route-name`)?.select();
+      return;
     } else if (action === 'delete') {
       remember();
       routes = routes.filter((r) => r !== route);
@@ -603,14 +658,22 @@ const DIM_ICONS: Record<string, string> = { aligned: '⤢', horizontal: '↔', v
 
 function renderLayers(): void {
   const focused = document.activeElement;
-  if (focused && layersBody.contains(focused) && focused.tagName === 'SELECT') return;
+  // Keep a select or a name being edited alive.
+  if (focused && layersBody.contains(focused) && (focused.tagName === 'SELECT' || focused.tagName === 'INPUT' && (focused as HTMLInputElement).type === 'text')) return;
   const route = activeRoute();
   const selectedDim = chart.selectedDimension()?.id;
   const routeRows = routes.map((r) => `
-    <div class="layer-row ${r.id === activeId ? 'active' : ''} ${r.visible ? '' : 'off'}" data-route="${r.id}" title="Klicken, um das Profil dieser Route anzuzeigen">
+    <div class="layer-row ${r.id === activeId ? 'active' : ''} ${r.visible ? '' : 'off'}" data-route="${r.id}" title="Klicken, um das Profil dieser Route anzuzeigen · Doppelklick auf den Namen zum Umbenennen">
       <button class="icon-button" data-layer="route-visible" title="${r.visible ? 'Ausblenden' : 'Einblenden'}">${r.visible ? ICON_EYE : ICON_EYE_OFF}</button>
       <span class="dot" style="background:${r.color}"></span><span class="layer-name">${escapeHtml(r.name)}</span>
     </div>`).join('') || '<div class="layer-empty">Noch keine Routen.</div>';
+  const areas = areaTool.areas;
+  const areaRows = areas.map((a) => `
+    <div class="layer-row ${a.id === areaTool.selectedId ? 'active' : ''} ${a.visible ? '' : 'off'}" data-area-layer="${a.id}" title="Klicken, um die Fläche auszuwählen · Doppelklick auf den Namen zum Umbenennen">
+      <button class="icon-button" data-layer="area-visible" title="${a.visible ? 'Ausblenden' : 'Einblenden'}">${a.visible ? ICON_EYE : ICON_EYE_OFF}</button>
+      <span class="dot" style="background:${a.color}"></span><span class="layer-name">${escapeHtml(a.name)}</span><span class="layer-value">${areaTool.volumeText(a)}</span>
+    </div>`).join('') || '<div class="layer-empty">Noch keine Flächen. Unter „05 · Volumen“ zeichnen.</div>';
+  const anyArea = areas.some((a) => a.visible);
   const dims = route?.dimensions ?? [];
   const anyVisible = dims.some((d) => !d.hidden);
   const dimRows = dims.map((d) => {
@@ -630,9 +693,13 @@ function renderLayers(): void {
     </div>`;
   layersBody.innerHTML =
     section('routes', `Routen <span class="count">${routes.length}</span>`, '', routeRows) +
+    section('areas', `Flächen <span class="count">${areas.length}</span>`,
+      areas.length ? `<button class="icon-button" data-layer="areas-all" title="${anyArea ? 'Alle ausblenden' : 'Alle einblenden'}">${anyArea ? ICON_EYE : ICON_EYE_OFF}</button>` : '', areaRows) +
     section('display', 'Anzeige', '', `
       <label class="layer-check"><input type="checkbox" data-layer="points" ${showPoints ? 'checked' : ''}> Routenpunkte</label>
       <label class="layer-check"><input type="checkbox" data-layer="cursor" ${showCursorMarker ? 'checked' : ''}> Positionsmarker aus dem Profil</label>
+      <label class="layer-check"><input type="checkbox" data-layer="area-labels" ${areaTool.showLabels ? 'checked' : ''}> Volumen-Beschriftung der Flächen</label>
+      <label class="layer-check"><input type="checkbox" data-layer="area-base" ${areaTool.showBase ? 'checked' : ''}> Basis der gewählten Fläche</label>
       <label class="layer-check"><input type="checkbox" data-layer="rider" ${showRider ? 'checked' : ''}> Fahrer-Silhouette im Profil (1,80 m)</label>`) +
     section('dims', `Bemaßungen <span class="count">${dims.length}</span>${route ? ` · ${escapeHtml(route.name)}` : ''}`,
       dims.length ? `<button class="icon-button" data-layer="dims-all" title="${anyVisible ? 'Alle ausblenden' : 'Alle einblenden'}">${anyVisible ? ICON_EYE : ICON_EYE_OFF}</button>` : '', dimRows);
@@ -656,9 +723,12 @@ function setDimensions(change: (dims: Dimension[]) => Dimension[]): void {
 
 layersBody.addEventListener('click', (event) => {
   const target = event.target as HTMLElement;
+  const nameEl = target.closest<HTMLElement>('.layer-name');
+  if (event.detail === 2 && nameEl) { startRename(nameEl); return; }
   const action = target.closest<HTMLElement>('[data-layer]')?.dataset.layer;
   const routeId = target.closest<HTMLElement>('[data-route]')?.dataset.route;
   const dimId = target.closest<HTMLElement>('[data-dim]')?.dataset.dim;
+  const areaId = target.closest<HTMLElement>('[data-area-layer]')?.dataset.areaLayer;
   const sectionId = target.closest<HTMLElement>('[data-layer-section]')?.dataset.layerSection;
   try {
     if (sectionId && !action) {
@@ -668,6 +738,13 @@ layersBody.addEventListener('click', (event) => {
       if (route) { route.visible = !route.visible; if (!route.visible && route.id === activeId) selectedPoint = null; refreshAll(); }
     } else if (routeId && !action) {
       setActive(routeId);
+    } else if (action === 'areas-all') {
+      areaTool.setVisible(!areaTool.areas.some((a) => a.visible));
+    } else if (action === 'area-visible' && areaId) {
+      const area = areaTool.areas.find((a) => a.id === areaId);
+      if (area) areaTool.setVisible(!area.visible, areaId);
+    } else if (areaId && !action) {
+      areaTool.select(areaId);
     } else if (action === 'dims-all') {
       const route = activeRoute();
       const hide = !!route?.dimensions.some((d) => !d.hidden);
@@ -685,6 +762,47 @@ layersBody.addEventListener('click', (event) => {
     }
   } catch (error) { report(error); }
 });
+/**
+ * Rename a route or area in place (double-click on its name). Triggered from the second click rather than
+ * 'dblclick', because the first click may re-render the panel (activating the route) and replace the element.
+ */
+function startRename(nameEl: HTMLElement): void {
+  const row = nameEl.closest<HTMLElement>('[data-route], [data-area-layer]');
+  if (!row) return;
+  const route = routes.find((r) => r.id === row.dataset.route);
+  const area = areaTool.areas.find((a) => a.id === row.dataset.areaLayer);
+  const item = route ?? area;
+  if (!item) return;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'layer-rename';
+  input.value = item.name;
+  input.spellcheck = false;
+  input.setAttribute('aria-label', route ? 'Routenname' : 'Flächenname');
+  nameEl.replaceWith(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = (save: boolean) => {
+    if (done) return;
+    done = true;
+    const name = input.value.trim();
+    if (save && name && name !== item.name) {
+      remember();
+      item.name = name.slice(0, 200);
+    }
+    input.blur();
+    if (route) { renderRouteList(); updateUI(); } else areaTool.refresh();
+    renderLayers();
+  };
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') finish(true);
+    else if (e.key === 'Escape') finish(false);
+  });
+  input.addEventListener('blur', () => finish(true));
+  input.addEventListener('click', (e) => e.stopPropagation());
+}
 layersBody.addEventListener('keydown', (event) => {
   const id = (event.target as HTMLElement).dataset.layerSection;
   if (id && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); toggleLayerSection(id); }
@@ -695,6 +813,8 @@ layersBody.addEventListener('change', (event) => {
   if (action === 'points') { showPoints = (target as HTMLInputElement).checked; if (!showPoints) { selectedPoint = null; hoverPoint = null; } refreshAll(false); }
   else if (action === 'cursor') { showCursorMarker = (target as HTMLInputElement).checked; if (!showCursorMarker) hoverMarker.visible = false; }
   else if (action === 'rider') { showRider = (target as HTMLInputElement).checked; updateUI(); }
+  else if (action === 'area-base') { areaTool.showBase = (target as HTMLInputElement).checked; areaTool.refresh(false); }
+  else if (action === 'area-labels') { areaTool.showLabels = (target as HTMLInputElement).checked; areaTool.refresh(false); }
   else if (action === 'dim-kind') {
     const dimId = target.closest<HTMLElement>('[data-dim]')?.dataset.dim;
     target.blur();
@@ -720,7 +840,9 @@ function setActive(id: string | null, refresh = true): void {
 }
 
 function updateHelp(): void {
-  element<HTMLElement>('viewport-help').textContent = mode === 'draw'
+  element<HTMLElement>('viewport-help').textContent = areaTool.drawing
+    ? `${areaTool.drawingHole ? 'Aussparung zeichnen' : 'Fläche zeichnen'} · Klick setzt Eckpunkt · Doppelklick, Enter oder Klick auf ersten Punkt schließt · Rechtsklick auf Punkt löscht ihn · Rücktaste entfernt letzten Punkt · Esc bricht ab`
+    : mode === 'draw'
     ? 'Zeichnen · Klick setzt Punkt · Klick auf Linie fügt ein · Punkt ziehen verschiebt · Entf oder Rechtsklick auf Punkt löscht · ziehen dreht · Rechtsklick + ziehen verschiebt · Mausrad zoomt'
     : 'Navigieren · ziehen dreht · Rechtsklick + ziehen verschiebt · Mausrad zoomt zum Mauszeiger';
   element<HTMLElement>('chart-help').textContent = selectionMode !== 'none' ? 'Einen Punkt im Profil anklicken'
@@ -787,6 +909,7 @@ function updateUI(): void {
   dimKind.value = chart.dimensionKind;
   renderLayers();
   updateHelp();
+  areaTool.syncZero();
 }
 
 function updateStatus(): void {
@@ -962,6 +1085,8 @@ let drag: { index: number; startX: number; startY: number; x: number; y: number;
 let press: { x: number; y: number } | null = null;
 /** Right button press on the 3D view: a right-click without moving on a route point deletes it. */
 let rightPress: { x: number; y: number } | null = null;
+/** Last left click while drawing an area, to recognise a double click. */
+let lastAreaClick: { t: number; x: number; y: number } | null = null;
 let dragFrame = 0;
 
 function applyDrag(final: boolean): void {
@@ -985,7 +1110,14 @@ viewport.addEventListener('pointerdown', (event) => {
   (document.activeElement as HTMLElement | null)?.blur?.();
   press = event.button === 0 ? { x: event.clientX, y: event.clientY } : null;
   rightPress = event.button === 2 ? { x: event.clientX, y: event.clientY } : null;
-  if (event.button !== 0 || !scan) return;
+  if (event.button !== 0 || !scan || areaTool.drawing) return;
+  // Corners of the selected volume area can be dragged in either mode.
+  if (areaTool.pointerDown(event)) {
+    controls.enabled = false;
+    renderer.domElement.setPointerCapture(event.pointerId);
+    renderer.domElement.style.cursor = 'grabbing';
+    return;
+  }
   if (mode !== 'draw' && !routeRevealed) return;
   const index = pickControl(event.clientX, event.clientY);
   if (index === null) return;
@@ -1000,6 +1132,7 @@ viewport.addEventListener('pointerdown', (event) => {
 }, { capture: true });
 
 window.addEventListener('pointermove', (event) => {
+  if (!drag && (event.target === renderer.domElement || areaTool.dragging) && areaTool.pointerMove(event)) return;
   if (drag) {
     drag.x = event.clientX;
     drag.y = event.clientY;
@@ -1014,10 +1147,18 @@ window.addEventListener('pointermove', (event) => {
   if (event.target !== renderer.domElement || event.buttons !== 0) return;
   const next = mode === 'draw' || routeRevealed ? pickControl(event.clientX, event.clientY) : null;
   if (next !== hoverPoint) { hoverPoint = next; updateMarkerStyles(); }
-  renderer.domElement.style.cursor = mode !== 'draw' ? (next !== null ? 'pointer' : 'grab') : next !== null ? 'grab' : 'crosshair';
+  renderer.domElement.style.cursor = areaTool.drawing ? 'crosshair' : areaTool.hovering ? 'grab'
+    : mode !== 'draw' ? (next !== null ? 'pointer' : 'grab') : next !== null ? 'grab' : 'crosshair';
 });
 
 window.addEventListener('pointerup', (event) => {
+  if (areaTool.dragging) {
+    controls.enabled = true;
+    areaTool.endDrag();
+    press = null;
+    renderer.domElement.style.cursor = 'grab';
+    return;
+  }
   if (drag) {
     controls.enabled = true;
     if (dragFrame) cancelAnimationFrame(dragFrame);
@@ -1030,6 +1171,7 @@ window.addEventListener('pointerup', (event) => {
   const right = rightPress;
   rightPress = null;
   if (right && event.button === 2 && scan && Math.hypot(event.clientX - right.x, event.clientY - right.y) < 5) {
+    if (areaTool.rightClick(event.clientX, event.clientY)) return;
     const index = pickControl(event.clientX, event.clientY);
     if (index !== null) {
       selectedPoint = index;
@@ -1041,12 +1183,22 @@ window.addEventListener('pointerup', (event) => {
   press = null;
   if (!start || event.button !== 0 || event.target !== renderer.domElement || !scan) return;
   if (Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 5) return;
+  if (areaTool.drawing) {
+    // Pointer events carry no click count, so detect a double click here.
+    const now = performance.now();
+    const double = !!lastAreaClick && now - lastAreaClick.t < 450 && Math.hypot(event.clientX - lastAreaClick.x, event.clientY - lastAreaClick.y) < 8;
+    lastAreaClick = double ? null : { t: now, x: event.clientX, y: event.clientY };
+    areaTool.click(event.clientX, event.clientY, double ? 2 : 1);
+    return;
+  }
   if (mode === 'navigate') {
     // Click on a route shows its points (and makes it active); click elsewhere hides them.
+    // Without a route, a click inside a volume area selects it.
     const route = pickRoute(event.clientX, event.clientY);
     if (route) setActive(route.id, false);
     routeRevealed = !!route;
     if (!route) selectedPoint = null;
+    if (route) areaTool.select(null); else areaTool.selectAt(event.clientX, event.clientY);
     try { refreshAll(); } catch (error) { report(error); }
     return;
   }
@@ -1178,6 +1330,7 @@ function undo(): void {
   if (!previous) return;
   routes = previous.routes.map((r) => ({ ...r, rev: 0 }));
   routes.forEach(bump);
+  areaTool.restore(previous.areas);
   if (activeId !== previous.activeId) { activeId = previous.activeId; chart.resetView(); }
   selectedPoint = null;
   refreshAll();
@@ -1209,6 +1362,7 @@ window.addEventListener('keydown', (event) => {
   if (!dimMenu.hidden && event.key === 'Escape') { closeDimMenu(); return; }
   if (exportDialog.isOpen || topViewDialog.isOpen || target.matches('input, select, textarea')) return;
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') { event.preventDefault(); undo(); return; }
+  if ((areaTool.drawing || lastFocus === '3d') && areaTool.key(event)) { event.preventDefault(); return; }
   if (event.key === 'Delete' || event.key === 'Backspace') {
     if (lastFocus === 'chart') { if (chart.deleteSelectedDimension()) updateUI(); }
     else if (selectedPoint !== null) removeSelectedPoint();
@@ -1254,6 +1408,8 @@ interface Project {
   zero: number;
   spacing: number;
   routes: ProjectRoute[];
+  areas?: AreaProject[];
+  areaFactors?: EarthFactors;
   activeIndex: number;
   site?: SiteInfo;
   topView?: TopViewSetting;
@@ -1334,7 +1490,7 @@ function projectFrom(value: unknown): Project {
   const t = p.topView as Record<string, unknown> | undefined;
   const savedTopView = t && isNumber(t.x) && isNumber(t.z) && isNumber(t.height) && t.height > 0 && typeof t.shape === 'string' && t.shape in INSET_ASPECTS
     ? { x: t.x, z: t.z, height: t.height, shape: t.shape as InsetShape } : undefined;
-  return { version: 2, scanName: p.scanName, fingerprint: p.fingerprint, zero: p.zero, spacing: p.spacing, routes: projectRoutes, activeIndex, site: savedSite, topView: savedTopView };
+  return { version: 2, scanName: p.scanName, fingerprint: p.fingerprint, zero: p.zero, spacing: p.spacing, routes: projectRoutes, activeIndex, site: savedSite, topView: savedTopView, areas: parseAreas(p.areas, routePoints), areaFactors: parseFactors(p.areaFactors) };
 }
 
 function applyProject(project: Project): void {
@@ -1354,6 +1510,7 @@ function applyProject(project: Project): void {
   activeId = routes[project.activeIndex]?.id ?? null;
   site = project.site ? { ...project.site } : { name: '', address: '', scanDate: isoDate(scan.modified) };
   topView = project.topView ? { ...project.topView } : null;
+  areaTool.load(project.areas ?? [], project.areaFactors);
   history = [];
   selectedPoint = null;
   pendingProject = null;
@@ -1373,6 +1530,8 @@ function currentProject(): Project | null {
   return {
     version: 2, scanName: scan.filename, fingerprint: scan.fingerprint, zero, spacing, site, topView: topView ?? undefined,
     activeIndex: Math.max(0, routes.findIndex((r) => r.id === activeId)),
+    areas: areaTool.areas.length ? areaTool.toProject() : undefined,
+    areaFactors: areaTool.areas.length ? { ...areaTool.factors } : undefined,
     routes: routes.map((r) => ({ name: r.name, color: r.color, visible: r.visible, points: r.points, dimensions: r.dimensions, selected: r.selected, labelAt: r.labelAt, width: r.width || undefined })),
   };
 }
@@ -1447,6 +1606,7 @@ async function openScan(files: File[], handles?: FileSystemFileHandle[], quiet =
     routes = [createRoute()];
     activeId = routes[0].id;
     history = []; selectedPoint = null; zero = 0; zeroInput.value = '0';
+    areaTool.reset();
     frameScan(scan.bounds);
     const size = scan.bounds.getSize(new THREE.Vector3());
     element<HTMLElement>('scan-title').textContent = scan.filename;
@@ -1502,7 +1662,7 @@ function topCamera(aspect: number, wholeScan = false, margin = 1.25): THREE.Pers
  * 3D view for the export, without intermediate route points. 'active': only the profiled route with
  * labelled start and end. 'all': every route as an overview, each labelled with its name, plus a legend.
  */
-function capture3D(width: number, height: number, cam: THREE.PerspectiveCamera, k: number, mode: ExportRoutes = 'active'): HTMLCanvasElement {
+function capture3D(width: number, height: number, cam: THREE.PerspectiveCamera, k: number, mode: ExportRoutes = 'active', distances = false): HTMLCanvasElement {
   const viewportWidth = renderer.getSize(new THREE.Vector2()).x;
   const out = capture3DPlain(width, height, cam, () => setLineWidthScale(Math.max(width / Math.max(viewportWidth, 1), 0.7)), mode);
   const ctx = out.getContext('2d')!;
@@ -1512,7 +1672,7 @@ function capture3D(width: number, height: number, cam: THREE.PerspectiveCamera, 
     drawRouteLegend(ctx, height, k);
   } else {
     const route = activeRoute();
-    if (route) drawRouteEnds(ctx, cam, width, height, k, route, 'start-end');
+    if (route) drawRouteEnds(ctx, cam, width, height, k, route, distances ? 'start-end' : 'dots');
   }
   return out;
 }
@@ -1697,6 +1857,8 @@ function capture3DPlain(width: number, height: number, cam: THREE.PerspectiveCam
     for (const { material, base, opacity } of savedLines) { material.userData.base = base; material.opacity = opacity; }
     if (routes.some((r, i) => r.visible !== savedVisibility[i])) { routes.forEach((r, i) => { r.visible = savedVisibility[i]; }); refreshGraphics(); }
   };
+  const areasVisible = areasRoot.visible;
+  areasRoot.visible = false;
   const markers = [...graphics.values()].flatMap((gfx) => gfx.markers);
   markers.forEach((sprite) => { sprite.visible = false; });
   prepare();
@@ -1714,6 +1876,7 @@ function capture3DPlain(width: number, height: number, cam: THREE.PerspectiveCam
     renderer.setPixelRatio(ratio);
     renderer.setSize(size.x, size.y, false);
     hoverMarker.visible = hoverVisible;
+    areasRoot.visible = areasVisible;
     markers.forEach((sprite) => { sprite.visible = true; });
     restoreRoutes();
     setLineWidthScale(1);
@@ -1753,6 +1916,7 @@ const exportDialog = new ExportDialog({
       title: route ? route.name : 'Höhenprofil',
       fileName: route?.name.trim() || 'Höhenprofil',
       lines,
+      length: samples.length ? samples[samples.length - 1].distance : null,
       routes: routes.filter((r) => r.visible).map((r) => ({ name: r.name, color: r.color, active: r.id === activeId })),
     };
   },
@@ -1774,6 +1938,7 @@ function animate(): void {
   controls.update();
   for (const gfx of graphics.values()) for (const sprite of gfx.markers) sprite.scale.setScalar(spriteScale(sprite.userData.px as number));
   hoverMarker.scale.setScalar(spriteScale(hoverMarker.userData.px as number));
+  areaTool.update(spriteScale);
   renderer.render(scene, camera);
   requestAnimationFrame(animate);
 }

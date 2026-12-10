@@ -25,6 +25,8 @@ export interface ExportInfo {
   title: string;
   fileName: string;
   lines: string[];
+  /** Horizontal length of the profiled route (m), if it has one. */
+  length: number | null;
   routes: { name: string; color: string; active: boolean }[];
 }
 
@@ -35,7 +37,8 @@ export interface ExportSource {
   profileAspect(): number;
   /** A fresh camera (and orbit target) for the export, independent of the main viewport. */
   createCamera(choice: CameraChoice): { camera: PerspectiveCamera; target: Vector3 };
-  capture3D(width: number, height: number, camera: PerspectiveCamera, k: number, routes: ExportRoutes): HTMLCanvasElement;
+  /** `distances`: label start and end of the profiled route with their distance in metres. */
+  capture3D(width: number, height: number, camera: PerspectiveCamera, k: number, routes: ExportRoutes, distances: boolean): HTMLCanvasElement;
   /** Camera for the top-view overview, looking straight down at the route and its surroundings. */
   createTopCamera(aspect: number): { camera: PerspectiveCamera; target: Vector3 };
   /** Top-down overview with the routes and start/end dots. */
@@ -69,6 +72,8 @@ interface Options {
   width: number;
   textScale: number;
   routes3d: ExportRoutes;
+  endDistances: boolean;
+  showLength: boolean;
   profileShare: number;
 }
 
@@ -151,12 +156,14 @@ export class ExportDialog {
                 <label class="opt"><span>Scan-Datum</span><input name="scanDate" type="date" disabled></label>
               </div>
               <label class="check"><input name="showScanDate" type="checkbox"> Stand des Scans angeben</label>
+              <label class="check"><input name="showLength" type="checkbox"> Streckenlänge unter dem Titel</label>
               <label class="opt"><span>Adresse</span><input name="address" type="text" placeholder="z. B. Raiffeisenstraße, 85309 Pörnbach"></label>
             </fieldset>
             <fieldset data-for3d>
               <legend>3D-Ansicht</legend>
               <label class="opt"><span>Kamera</span><span class="opt-row"><select name="camera"><option value="current">Wie im Programm</option><option value="top">Draufsicht auf die Route</option></select><button type="button" data-reset3d title="3D-Ansicht zurücksetzen">Zurücksetzen</button></span></label>
               <label class="opt"><span>Routen</span><select name="routes3d"><option value="active">Nur aktive Route (Start und Ende)</option><option value="all">Alle Routen (Routenübersicht)</option></select></label>
+              <label class="check" data-foractive><input name="endDistances" type="checkbox"> Start und Ende beschriften (mit Metern)</label>
               <p class="hint" data-forall>Routennamen in der Vorschau anklicken und entlang der Route ziehen, damit sie sich nicht überdecken.</p>
               <label class="check"><input name="inset" type="checkbox" checked> Draufsicht als Übersicht einblenden</label>
               <div class="opt-pair" data-forinset>
@@ -310,6 +317,8 @@ export class ExportDialog {
       width: Number(value('width')),
       textScale: Number(value('textScale')) / 100,
       routes3d: value('routes3d') as ExportRoutes,
+      endDistances: checked('endDistances'),
+      showLength: checked('showLength'),
       profileShare: Number(value('profileShare')) / 100,
     };
   }
@@ -392,6 +401,7 @@ export class ExportDialog {
     this.root.querySelectorAll<HTMLElement>('[data-forshare]').forEach((el) => { el.hidden = options.layout !== 'stacked' || options.format === 'auto'; });
     this.root.querySelectorAll<HTMLElement>('[data-forauto]').forEach((el) => { el.hidden = options.format !== 'auto'; });
     this.root.querySelectorAll<HTMLElement>('[data-forall]').forEach((el) => { el.hidden = options.routes3d !== 'all'; });
+    this.root.querySelectorAll<HTMLElement>('[data-foractive]').forEach((el) => { el.hidden = options.routes3d !== 'active'; });
     this.root.querySelector('[data-sharevalue]')!.textContent = `${Math.round(options.profileShare * 100)} %`;
     this.overlay3D.querySelector('span')!.textContent = options.routes3d === 'all'
       ? '3D · ziehen dreht · Routennamen ziehen verschiebt sie · Mausrad zoomt'
@@ -453,7 +463,8 @@ export class ExportDialog {
     const gap = Math.round(18 * k);
     const titleSize = Math.round(30 * k);
     const subtitleSize = Math.round(16 * k);
-    const subtitle = [o.siteName, o.address, o.showScanDate && o.scanDate ? `Stand des Scans ${formatScanDate(o.scanDate)}` : ''].filter(Boolean).join('  ·  ');
+    const length = o.showLength && info.length !== null ? `Streckenlänge ${info.length.toFixed(2).replace('.', ',')} m` : '';
+    const subtitle = [o.siteName, o.address, length, o.showScanDate && o.scanDate ? `Stand des Scans ${formatScanDate(o.scanDate)}` : ''].filter(Boolean).join('  ·  ');
     const titleBlock = titleSize + (subtitle ? Math.round(8 * k) + subtitleSize : 0);
     // The logo spans from the top of the title's capitals to the baseline of the line below it.
     const logoTop = 0.14 * titleSize;
@@ -529,7 +540,7 @@ export class ExportDialog {
 
     // 3D view.
     if (panel3D && this.camera) {
-      const shot = this.source.capture3D(panel3D.w, panel3D.h, this.camera, k, o.routes3d);
+      const shot = this.source.capture3D(panel3D.w, panel3D.h, this.camera, k, o.routes3d, o.endDistances);
       ctx.save();
       roundRect(ctx, panel3D.x, panel3D.y, panel3D.w, panel3D.h, 8 * k, joined ? 'top' : 'all');
       ctx.clip();

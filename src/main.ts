@@ -13,7 +13,9 @@ import {
   type Anchor,
   type Dimension, type DimensionKind, type Point2, type Sample,
 } from './profile';
-import { disposeScan, loadScan, type Scan } from './scan';
+import { disposeScan, loadScan, matchesScan, type Scan } from './scan';
+import { BUNDLE_EXTENSION, isBundle, readBundle, writeBundle } from './bundle';
+import { showProgress, type Progress } from './progress';
 import { canPickFiles, pickScanFiles, readRemembered, rememberedScan, rememberScan } from './scanStore';
 import { AreaTool, parseAreas, parseFactors, type Area, type AreaProject } from './areas';
 import type { EarthFactors } from './volume';
@@ -38,7 +40,7 @@ app.innerHTML = `
     <header class="header">
       <div class="brand"><span class="logo">${iconSvg()}</span><div>Track Profile<div class="subtitle">Dein Gelände im Profil</div></div></div>
       <div class="header-actions">
-        <label class="file-button"><input id="project-file" type="file" accept=".json,application/json">Projekt öffnen</label>
+        <label class="file-button"><input id="project-file" type="file" accept=".trackprofile,.zip,.json,application/json">Projekt öffnen</label>
         <button id="cancel-project" disabled>Öffnen abbrechen</button>
         <button id="save-project" disabled>Projekt speichern</button>
         <button id="export" class="primary" disabled>Exportieren…</button>
@@ -47,10 +49,12 @@ app.innerHTML = `
     <div class="workspace">
       <aside class="sidebar">
         <div class="section"><h2>01 · Scan</h2>
-          <label class="file-button primary"><input id="scan-file" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2">＋ Scan-Dateien laden</label>
-          <p>Bei glTF auch die zugehörigen Dateien auswählen. Alles bleibt auf deinem Gerät.</p>
+          <label class="file-button primary"><input id="scan-file" type="file" multiple accept=".glb,.gltf,.obj,.mtl,.bin,.png,.jpg,.jpeg,.webp,.ktx2">＋ Scan-Dateien laden</label>
+          <p>Bei glTF und OBJ auch die zugehörigen Dateien (z. B. .bin, .mtl, Texturen) auswählen. Alles bleibt auf deinem Gerät.</p>
+          <button id="replace-scan" class="wide" disabled title="Anderen Scan laden und Routen, Bemaßungen und Flächen behalten">Scan austauschen…</button>
+          <input id="replace-scan-file" type="file" multiple hidden accept=".glb,.gltf,.obj,.mtl,.bin,.png,.jpg,.jpeg,.webp,.ktx2">
           <button id="top-view-setup" class="wide" disabled>Draufsicht für Export festlegen…</button>
-          <div id="status" class="status">Lade einen GLB- oder glTF-Scan, um zu beginnen.</div>
+          <div id="status" class="status">Lade einen GLB-, glTF- oder OBJ-Scan, um zu beginnen.</div>
         </div>
         <div class="section"><h2>02 · Routen</h2>
           <div id="route-list" class="route-list"></div>
@@ -870,6 +874,7 @@ function updateUI(): void {
   element<HTMLButtonElement>('draw').disabled = !scan;
   element<HTMLButtonElement>('add-route').disabled = !scan;
   element<HTMLButtonElement>('top-view-setup').disabled = !scan;
+  element<HTMLButtonElement>('replace-scan').disabled = !scan;
   element<HTMLButtonElement>('undo').disabled = !history.length;
   element<HTMLButtonElement>('remove').disabled = !route?.points.length;
   element<HTMLButtonElement>('clear').disabled = !route?.points.length;
@@ -1494,7 +1499,7 @@ function projectFrom(value: unknown): Project {
 }
 
 function applyProject(project: Project): void {
-  if (!scan || scan.fingerprint !== project.fingerprint) throw new Error(`Der Scan passt nicht zum Projekt. Wähle den originalen Scan „${project.scanName}“ und seine zugehörigen Dateien.`);
+  if (!scan || !matchesScan(project.fingerprint, scan)) throw new Error(`Der Scan passt nicht zum Projekt. Wähle den originalen Scan „${project.scanName}“ und seine zugehörigen Dateien.`);
   spacing = project.spacing;
   spacingInput.value = String(spacing);
   zero = project.zero;
@@ -1523,7 +1528,7 @@ function applyProject(project: Project): void {
 on('cancel-project', () => {
   pendingProject = null;
   element<HTMLButtonElement>('cancel-project').disabled = true;
-  setStatus(scan ? `${scan.filename} bleibt geöffnet.` : 'Lade einen GLB- oder glTF-Scan, um zu beginnen.');
+  setStatus(scan ? `${scan.filename} bleibt geöffnet.` : 'Lade einen GLB-, glTF- oder OBJ-Scan, um zu beginnen.');
 });
 function currentProject(): Project | null {
   if (!scan) return null;
@@ -1535,21 +1540,51 @@ function currentProject(): Project | null {
     routes: routes.map((r) => ({ name: r.name, color: r.color, visible: r.visible, points: r.points, dimensions: r.dimensions, selected: r.selected, labelAt: r.labelAt, width: r.width || undefined })),
   };
 }
-on('save-project', () => {
+/** File name for a saved project: the facility name, or else the scan's name. */
+function projectFileName(): string {
+  const base = (site.name.trim() || scan?.filename.replace(/\.[^.]+$/, '') || 'track-profile').replace(/[\\/:*?"<>|]+/g, '_');
+  return base + BUNDLE_EXTENSION;
+}
+on('save-project', () => { void saveProject(); });
+async function saveProject(): Promise<void> {
   const project = currentProject();
-  if (!project) return;
-  const url = URL.createObjectURL(new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' }));
-  const link = document.createElement('a');
-  link.href = url; link.download = 'track-profile-project.json'; link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-});
+  if (!project || !scan) return;
+  const progress = showProgress('Projekt wird gespeichert');
+  try {
+    await progress.step('Scan wird ins Projekt gepackt', 0);
+    const blob = await writeBundle({ ...project, scanModified: scan.modified }, scan.files, (f) => progress.step('Scan wird ins Projekt gepackt', f));
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url; link.download = projectFileName(); link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    setStatus(`Projekt mit Scan gespeichert (${num(blob.size / 1048576, 1)} MB). Es lässt sich ohne erneute Scan-Auswahl öffnen.`);
+  } catch (error) { report(error); }
+  finally { progress.close(); }
+}
 projectFile.addEventListener('change', async () => {
   try {
     const file = projectFile.files?.[0];
     if (!file) return;
+    if (await isBundle(file)) {
+      const progress = showProgress('Projekt wird geöffnet');
+      try {
+        await progress.step('Projektdatei wird gelesen', 0);
+        const bundle = await readBundle(file, (f) => progress.step('Projektdatei wird gelesen', f));
+        pendingProject = projectFrom(bundle.project);
+        element<HTMLButtonElement>('cancel-project').disabled = false;
+        if (scan && matchesScan(pendingProject.fingerprint, scan)) { applyProject(pendingProject); return; }
+        if (bundle.files.length) { await openScan(bundle.files, undefined, false, progress); return; }
+      } catch (error) {
+        pendingProject = null;
+        element<HTMLButtonElement>('cancel-project').disabled = true;
+        throw error;
+      } finally { progress.close(); }
+      setStatus(`Die Projektdatei enthält keinen Scan. Wähle den Scan „${pendingProject.scanName}“ und seine zugehörigen Dateien, um das Projekt zu öffnen.`, 'warn');
+      return;
+    }
     pendingProject = projectFrom(JSON.parse(await file.text()));
     element<HTMLButtonElement>('cancel-project').disabled = false;
-    if (scan && scan.fingerprint === pendingProject.fingerprint) { applyProject(pendingProject); return; }
+    if (scan && matchesScan(pendingProject.fingerprint, scan)) { applyProject(pendingProject); return; }
     // Reopen the scan from where it was loaded before, if the browser remembers it and it has not moved.
     const handles = await rememberedScan(pendingProject.fingerprint);
     if (handles) {
@@ -1574,6 +1609,34 @@ scanFile.closest('label')!.addEventListener('click', async (event) => {
     if (handles?.length) await openScan(await Promise.all(handles.map((h) => h.getFile())), handles);
   } catch (error) { report(error); }
 });
+// Replace the scan but keep routes, dimensions and areas (they stay at their model coordinates).
+async function replaceScan(files: File[], handles?: FileSystemFileHandle[]): Promise<void> {
+  const project = currentProject();
+  if (!project) return;
+  pendingProject = { ...project, fingerprint: '', scanName: '' };
+  replacingScan = true;
+  try {
+    if (await openScan(files, handles) && scan) setStatus(`Scan durch „${scan.filename}“ ersetzt. Routen, Bemaßungen und Flächen wurden übernommen.${scan.warning ? ` ${scan.warning}` : ''}`, scan.warning ? 'warn' : 'normal');
+  } finally {
+    replacingScan = false;
+    if (pendingProject?.fingerprint === '') pendingProject = null;
+  }
+}
+const replaceScanFile = element<HTMLInputElement>('replace-scan-file');
+on('replace-scan', () => {
+  if (!canPickFiles) { replaceScanFile.click(); return; }
+  void (async () => {
+    try {
+      const handles = await pickScanFiles();
+      if (handles?.length) await replaceScan(await Promise.all(handles.map((h) => h.getFile())), handles);
+    } catch (error) { report(error); }
+  })();
+});
+replaceScanFile.addEventListener('change', async () => {
+  if (!replaceScanFile.files?.length) return;
+  try { await replaceScan(Array.from(replaceScanFile.files)); } finally { replaceScanFile.value = ''; }
+});
+
 scanFile.addEventListener('change', async () => {
   if (!scanFile.files?.length) return;
   try { await openScan(Array.from(scanFile.files)); } finally { scanFile.value = ''; }
@@ -1581,21 +1644,27 @@ scanFile.addEventListener('change', async () => {
 
 /** True while the dev server restores the last scan and project after a reload. */
 let restoringDevSession = false;
+/** True while "Scan austauschen" loads a new scan for the open project. */
+let replacingScan = false;
 
 /** Load scan files. With `quiet`, a fingerprint mismatch returns false instead of reporting an error. */
-async function openScan(files: File[], handles?: FileSystemFileHandle[], quiet = false): Promise<boolean> {
+async function openScan(files: File[], handles?: FileSystemFileHandle[], quiet = false, sharedProgress?: Progress): Promise<boolean> {
+  const progress = sharedProgress ?? showProgress(pendingProject ? 'Projekt wird geöffnet' : 'Scan wird geladen');
   try {
     setStatus('Scan wird geladen und aufbereitet…');
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    const loaded = await loadScan(files);
-    if (pendingProject && pendingProject.fingerprint !== loaded.fingerprint && quiet) {
-      disposeScan(loaded);
-      return false;
+    const loaded = await loadScan(files, (label, fraction) => progress.step(label, fraction));
+    if (pendingProject && !replacingScan && !matchesScan(pendingProject.fingerprint, loaded)) {
+      if (quiet) { disposeScan(loaded); return false; }
+      progress.close();
+      const ok = window.confirm(`Der gewählte Scan „${loaded.filename}“ ist nicht der, mit dem das Projekt gespeichert wurde („${pendingProject.scanName}“).\n\nTrotzdem verwenden? Routen, Bemaßungen und Flächen bleiben an ihren Koordinaten im Modell.`);
+      if (!ok) {
+        disposeScan(loaded);
+        setStatus(`Wähle den Scan „${pendingProject.scanName}“ und seine zugehörigen Dateien, oder „Öffnen abbrechen“.`, 'warn');
+        return false;
+      }
     }
-    if (pendingProject && pendingProject.fingerprint !== loaded.fingerprint) {
-      disposeScan(loaded);
-      throw new Error(`Der Scan passt nicht zum Projekt. Wähle den originalen Scan „${pendingProject.scanName}“ und seine zugehörigen Dateien.`);
-    }
+    if (pendingProject) pendingProject = { ...pendingProject, fingerprint: loaded.fingerprint, scanName: loaded.filename };
+    await progress.step('Projekt wird aufgebaut', null);
     if (scan) { scene.remove(scan.root); disposeScan(scan); }
     for (const gfx of graphics.values()) disposeGraphics(gfx);
     graphics.clear();
@@ -1617,11 +1686,13 @@ async function openScan(files: File[], handles?: FileSystemFileHandle[], quiet =
     site = { name: '', address: '', scanDate: isoDate(loaded.modified) };
     topView = null;
     if (pendingProject) applyProject(pendingProject); else refreshAll();
+    if (loaded.warning) setStatus(`${status.textContent} ${loaded.warning}`, 'warn');
     if (!restoringDevSession) void saveDevScan(files);
     // Set up the export's top view right away, unless the project already has one.
-    if (!topView && !restoringDevSession) topViewDialog.open();
+    if (!topView && !restoringDevSession) { progress.close(); topViewDialog.open(); }
     return true;
   } catch (error) { report(error); return false; }
+  finally { if (!sharedProgress) progress.close(); }
 }
 
 // ---------------------------------------------------------------- export

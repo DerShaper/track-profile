@@ -17,7 +17,7 @@ Open the local address printed by Vite. Run `npm run build` to update the `dist`
 
 ## Use
 
-1. Select **Load scan files** and choose one GLB, or a glTF and all of its accompanying textures and binary files together. Compressed formats requiring external decoders are not supported. USDZ and BLEND must be converted to glTF/GLB first.
+1. Select **Load scan files** and choose one GLB, or a glTF and all of its accompanying textures and binary files together, or an OBJ together with its MTL material file and texture images (without the MTL file the scan is shown untextured). Compressed formats requiring external decoders are not supported. USDZ and BLEND must be converted to glTF/GLB first.
 2. Orbit (drag), pan (right-drag) and zoom at the cursor (scroll) work in both modes. In **Draw** mode, click the scan to add a point, click on the route line to insert a point, drag a point to move it, and select a point and press Delete (or **Remove point**) to remove it. **Navigate** mode locks the points against accidental edits. Undo (Ctrl+Z) covers point, route and dimension changes.
 3. **Routes**: **New route** adds another route. Click a route to make it active (its profile is shown), rename it in place, change its colour with the swatch, hide or show it with the eye icon, or delete it.
 4. The lower graph shows cumulative horizontal route distance against height for the active route. Scroll zooms at the cursor and dragging pans; **Fit profile** resets the view. The grid refines down to 10 cm when zoomed in. Horizontal and vertical metres always have equal pixel scale.
@@ -32,12 +32,12 @@ Open the local address printed by Vite. Run `npm run build` to update the `dist`
 
 ## Accuracy and limitations
 
-- glTF units are treated as metres with Y up, after the model's transforms. The scan's actual scale and accuracy depend on its source. No calibration or surveyed altitude is inferred; height is relative to the chosen local zero.
+- glTF and OBJ units are treated as metres with Y up (for glTF after the model's transforms). Export OBJ scans in metres with Y up. The scan's actual scale and accuracy depend on its source. No calibration or surveyed altitude is inferred; height is relative to the chosen local zero.
 - Vertical rays select the topmost scanned surface. Trees, riders and other objects can therefore appear in the profile. Holes appear as gaps, and measurements crossing gaps are unavailable.
 - The user interface is in German. Dimension values are shown rounded to 0.05 m steps.
 - The default sampling interval is 0.05 m. Reduce it to capture narrower features, subject to the 20,000-sample limit; the app reports when that limit increases the effective interval. Features narrower than the sampling interval may be missed.
 - The editable spline can deviate from the drawn control points between them. Check its position on the scan, especially around sharp turns.
-- For glTF files, companion files must have unique filenames, and remote asset URLs are not loaded. Reopening a project verifies the selected file contents; select the same set of files.
+- For glTF and OBJ files, companion files must have unique filenames, and remote asset URLs are not loaded. Reopening a project verifies the selected file contents; select the same set of files.
 - The profile is not vertically exaggerated. A long route with small height variation can appear nearly flat until uniformly zoomed; a 1:1 fit is retained in the PNG.
 
 ## Development

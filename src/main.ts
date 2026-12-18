@@ -47,10 +47,10 @@ app.innerHTML = `
     <div class="workspace">
       <aside class="sidebar">
         <div class="section"><h2>01 · Scan</h2>
-          <label class="file-button primary"><input id="scan-file" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2">＋ Scan-Dateien laden</label>
-          <p>Bei glTF auch die zugehörigen Dateien auswählen. Alles bleibt auf deinem Gerät.</p>
+          <label class="file-button primary"><input id="scan-file" type="file" multiple accept=".glb,.gltf,.obj,.mtl,.bin,.png,.jpg,.jpeg,.webp,.ktx2">＋ Scan-Dateien laden</label>
+          <p>Bei glTF und OBJ auch die zugehörigen Dateien (z. B. .bin, .mtl, Texturen) auswählen. Alles bleibt auf deinem Gerät.</p>
           <button id="top-view-setup" class="wide" disabled>Draufsicht für Export festlegen…</button>
-          <div id="status" class="status">Lade einen GLB- oder glTF-Scan, um zu beginnen.</div>
+          <div id="status" class="status">Lade einen GLB-, glTF- oder OBJ-Scan, um zu beginnen.</div>
         </div>
         <div class="section"><h2>02 · Routen</h2>
           <div id="route-list" class="route-list"></div>
@@ -1523,7 +1523,7 @@ function applyProject(project: Project): void {
 on('cancel-project', () => {
   pendingProject = null;
   element<HTMLButtonElement>('cancel-project').disabled = true;
-  setStatus(scan ? `${scan.filename} bleibt geöffnet.` : 'Lade einen GLB- oder glTF-Scan, um zu beginnen.');
+  setStatus(scan ? `${scan.filename} bleibt geöffnet.` : 'Lade einen GLB-, glTF- oder OBJ-Scan, um zu beginnen.');
 });
 function currentProject(): Project | null {
   if (!scan) return null;
@@ -1617,6 +1617,7 @@ async function openScan(files: File[], handles?: FileSystemFileHandle[], quiet =
     site = { name: '', address: '', scanDate: isoDate(loaded.modified) };
     topView = null;
     if (pendingProject) applyProject(pendingProject); else refreshAll();
+    if (loaded.warning) setStatus(`${status.textContent} ${loaded.warning}`, 'warn');
     if (!restoringDevSession) void saveDevScan(files);
     // Set up the export's top view right away, unless the project already has one.
     if (!topView && !restoringDevSession) topViewDialog.open();

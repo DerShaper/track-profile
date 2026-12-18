@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MTLLoader } from 'three/examples/jsm/loaders/MTLLoader.js';
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { acceleratedRaycast, MeshBVH } from 'three-mesh-bvh';
 
 export interface Scan {
@@ -10,6 +12,19 @@ export interface Scan {
   /** Last-modified time of the main scan file (ms since epoch), a hint for the scan date. */
   modified: number;
   heightAt: (x: number, z: number) => number | null;
+  /** Hint for the user, e.g. when an OBJ's material file was not selected. */
+  warning?: string;
+}
+
+/** Names of the material libraries an OBJ file refers to (`mtllib` lines). */
+export function objMaterialLibraries(text: string): string[] {
+  const names: string[] = [];
+  for (const match of text.matchAll(/^[ \t]*mtllib[ \t]+(.+?)[ \t]*$/gm)) names.push(match[1]);
+  return names;
+}
+
+function baseName(path: string): string {
+  return decodeURIComponent(path.replace(/\\/g, '/').split('/').pop() || '').toLowerCase();
 }
 
 async function fingerprint(files: File[]): Promise<string> {
@@ -23,8 +38,8 @@ async function fingerprint(files: File[]): Promise<string> {
 
 export async function loadScan(fileList: FileList | File[]): Promise<Scan> {
   const files = Array.from(fileList);
-  const roots = files.filter((file) => /\.(glb|gltf)$/i.test(file.name));
-  if (roots.length !== 1) throw new Error('Wähle genau eine GLB- oder glTF-Datei und ggf. die zugehörigen Dateien.');
+  const roots = files.filter((file) => /\.(glb|gltf|obj)$/i.test(file.name));
+  if (roots.length !== 1) throw new Error('Wähle genau eine GLB-, glTF- oder OBJ-Datei und ggf. die zugehörigen Dateien.');
   const rootFile = roots[0];
   const byName = new Map<string, File>();
   for (const file of files) {
@@ -32,23 +47,23 @@ export async function loadScan(fileList: FileList | File[]): Promise<Scan> {
     if (byName.has(key)) throw new Error(`Doppelter Dateiname: ${file.name}. Wähle Dateien mit eindeutigen Namen.`);
     byName.set(key, file);
   }
+  const isObj = /\.obj$/i.test(rootFile.name);
   const urls: string[] = [];
   const manager = new THREE.LoadingManager();
   manager.setURLModifier((url) => {
     if (url.startsWith('blob:') || url.startsWith('data:')) return url;
     if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(url)) throw new Error(`Externe Dateiverweise werden nicht unterstützt: ${url}`);
-    const filename = decodeURIComponent(url.replace(/\\/g, '/').split('/').pop() || '').toLowerCase();
-    const file = byName.get(filename);
-    if (!file) throw new Error(`Zugehörige Datei fehlt: ${url}. Wähle sie zusammen mit der glTF-Datei aus.`);
+    const file = byName.get(baseName(url));
+    if (!file) throw new Error(`Zugehörige Datei fehlt: ${url}. Wähle sie zusammen mit der ${isObj ? 'OBJ' : 'glTF'}-Datei aus.`);
     const objectUrl = URL.createObjectURL(file);
     urls.push(objectUrl);
     return objectUrl;
   });
   try {
-    const loader = new GLTFLoader(manager);
-    const data = await rootFile.arrayBuffer();
-    const gltf = await loader.parseAsync(data, '');
-    const root = gltf.scene;
+    let root: THREE.Group;
+    let warning: string | undefined;
+    if (isObj) ({ root, warning } = await parseObj(rootFile, byName, manager));
+    else root = (await new GLTFLoader(manager).parseAsync(await rootFile.arrayBuffer(), '')).scene;
     root.updateMatrixWorld(true);
     let meshes = 0;
     root.traverse((object) => {
@@ -76,10 +91,40 @@ export async function loadScan(fileList: FileList | File[]): Promise<Scan> {
       const hits = raycaster.intersectObject(root, true);
       return hits.length ? hits[0].point.y : null;
     };
-    return { root, bounds, fingerprint: await fingerprint(files), filename: rootFile.name, modified: rootFile.lastModified, heightAt };
+    return { root, bounds, fingerprint: await fingerprint(files), filename: rootFile.name, modified: rootFile.lastModified, heightAt, warning };
   } finally {
     urls.forEach((url) => URL.revokeObjectURL(url));
   }
+}
+
+/**
+ * Parse an OBJ file with its MTL material libraries and textures (when selected).
+ * Like glTF, OBJ coordinates are taken as metres with Y up.
+ */
+async function parseObj(file: File, byName: Map<string, File>, manager: THREE.LoadingManager): Promise<{ root: THREE.Group; warning?: string }> {
+  const text = await file.text();
+  // Textures load asynchronously; wait for them before the file URLs are revoked.
+  let started = false;
+  let failed: string | null = null;
+  const settled = new Promise<void>((resolve) => { manager.onLoad = () => resolve(); });
+  manager.onStart = () => { started = true; };
+  manager.onError = (url) => { failed = url; };
+  const loader = new OBJLoader(manager);
+  const missing: string[] = [];
+  for (const name of objMaterialLibraries(text)) {
+    const mtl = byName.get(baseName(name));
+    if (!mtl) { missing.push(name); continue; }
+    const materials = new MTLLoader(manager).parse(await mtl.text(), '');
+    materials.preload();
+    loader.setMaterials(materials);
+  }
+  const root = loader.parse(text);
+  if (started) await settled;
+  if (failed) throw new Error(`Textur konnte nicht gelesen werden: ${failed}`);
+  const warning = missing.length
+    ? `Materialdatei ${missing.join(', ')} nicht ausgewählt: Der Scan wird ohne Farben/Texturen angezeigt. Wähle sie zusammen mit der OBJ-Datei und den Texturbildern aus.`
+    : undefined;
+  return { root, warning };
 }
 
 export function disposeScan(scan: Scan): void {

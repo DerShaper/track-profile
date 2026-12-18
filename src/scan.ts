@@ -8,6 +8,10 @@ export interface Scan {
   root: THREE.Group;
   bounds: THREE.Box3;
   fingerprint: string;
+  /** Fingerprint entry of the main scan file alone (`name:size:sha256`). */
+  rootEntry: string;
+  /** All files the scan was loaded from, kept so projects can store them. */
+  files: File[];
   filename: string;
   /** Last-modified time of the main scan file (ms since epoch), a hint for the scan date. */
   modified: number;
@@ -27,16 +31,24 @@ function baseName(path: string): string {
   return decodeURIComponent(path.replace(/\\/g, '/').split('/').pop() || '').toLowerCase();
 }
 
-async function fingerprint(files: File[]): Promise<string> {
-  const entries = await Promise.all(files.map(async (file) => {
-    const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
-    const hex = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
-    return `${file.name}:${file.size}:${hex}`;
-  }));
-  return entries.sort().join('|');
+async function fileEntry(file: File): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+  const hex = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${file.name}:${file.size}:${hex}`;
 }
 
-export async function loadScan(fileList: FileList | File[]): Promise<Scan> {
+/**
+ * Whether a scan is the one a project was saved with: the same set of files,
+ * or at least the same main file (companion files may have been selected differently).
+ */
+export function matchesScan(projectFingerprint: string, scan: Pick<Scan, 'fingerprint' | 'rootEntry'>): boolean {
+  return projectFingerprint === scan.fingerprint || projectFingerprint.split('|').includes(scan.rootEntry);
+}
+
+/** Reports a loading step; `fraction` null means unknown progress. */
+export type ScanProgress = (label: string, fraction: number | null) => Promise<void> | void;
+
+export async function loadScan(fileList: FileList | File[], progress?: ScanProgress): Promise<Scan> {
   const files = Array.from(fileList);
   const roots = files.filter((file) => /\.(glb|gltf|obj)$/i.test(file.name));
   if (roots.length !== 1) throw new Error('Wähle genau eine GLB-, glTF- oder OBJ-Datei und ggf. die zugehörigen Dateien.');
@@ -60,22 +72,24 @@ export async function loadScan(fileList: FileList | File[]): Promise<Scan> {
     return objectUrl;
   });
   try {
+    await progress?.('Scan wird eingelesen', null);
     let root: THREE.Group;
     let warning: string | undefined;
     if (isObj) ({ root, warning } = await parseObj(rootFile, byName, manager));
     else root = (await new GLTFLoader(manager).parseAsync(await rootFile.arrayBuffer(), '')).scene;
     root.updateMatrixWorld(true);
-    let meshes = 0;
-    root.traverse((object) => {
-      if (!(object instanceof THREE.Mesh)) return;
-      meshes++;
+    const meshList: THREE.Mesh[] = [];
+    root.traverse((object) => { if (object instanceof THREE.Mesh) meshList.push(object); });
+    const meshes = meshList.length;
+    for (const [index, object] of meshList.entries()) {
+      await progress?.('Höhenabfrage wird vorbereitet', index / Math.max(meshes, 1));
       const geometry = object.geometry;
       if (!geometry.boundsTree) geometry.boundsTree = new MeshBVH(geometry);
       object.raycast = acceleratedRaycast;
       for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
         material.side = THREE.DoubleSide;
       }
-    });
+    }
     if (!meshes) throw new Error('Der Scan enthält kein Dreiecksnetz.');
     const bounds = new THREE.Box3().setFromObject(root);
     if (bounds.isEmpty() || !Number.isFinite(bounds.min.y) || !Number.isFinite(bounds.max.y)) {
@@ -91,7 +105,10 @@ export async function loadScan(fileList: FileList | File[]): Promise<Scan> {
       const hits = raycaster.intersectObject(root, true);
       return hits.length ? hits[0].point.y : null;
     };
-    return { root, bounds, fingerprint: await fingerprint(files), filename: rootFile.name, modified: rootFile.lastModified, heightAt, warning };
+    await progress?.('Prüfsumme wird berechnet', null);
+    const entries = await Promise.all(files.map(fileEntry));
+    const rootEntry = entries[files.indexOf(rootFile)];
+    return { root, bounds, fingerprint: [...entries].sort().join('|'), rootEntry, files, filename: rootFile.name, modified: rootFile.lastModified, heightAt, warning };
   } finally {
     urls.forEach((url) => URL.revokeObjectURL(url));
   }

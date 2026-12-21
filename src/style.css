@@ -37,6 +37,12 @@ button.wide{width:100%;margin-top:8px}
 .hint{font-size:12px;color:var(--muted);line-height:1.5}
 .status{border-radius:8px;padding:10px;background:#123a47;color:#cfe9f0;line-height:1.45;font-size:12px}.status.error{background:#4b2929;color:#ffcccc}.status.warn{background:#4a3e23;color:#f5dd9f}
 .mode-row{margin-top:12px}
+.compare{margin-bottom:10px}.compare .file-button{width:100%;justify-content:center;box-sizing:border-box;margin-bottom:6px}
+.compare-controls{border:1px solid var(--line);border-radius:8px;padding:9px;background:var(--field)}
+.compare-name{font-size:12px;color:var(--muted-2);overflow-wrap:anywhere;margin-bottom:6px}
+.compare-controls input[type=range]{width:100%;accent-color:var(--brand)}
+.compare-labels{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin:2px 0 8px}.compare-labels strong{color:var(--text)}
+.compare-controls button{width:100%}
 
 /* Route list */
 .route-list{display:flex;flex-direction:column;gap:6px}

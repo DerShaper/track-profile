@@ -14,6 +14,7 @@ import {
   type Dimension, type DimensionKind, type Point2, type Sample,
 } from './profile';
 import { disposeScan, loadScan, type Scan } from './scan';
+import { addHeightMorph, applyBlend, removeHeightMorph } from './compare';
 import { canPickFiles, pickScanFiles, readRemembered, rememberedScan, rememberScan } from './scanStore';
 import { AreaTool, parseAreas, parseFactors, type Area, type AreaProject } from './areas';
 import type { EarthFactors } from './volume';
@@ -50,6 +51,15 @@ app.innerHTML = `
           <label class="file-button primary"><input id="scan-file" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2">＋ Scan-Dateien laden</label>
           <p>Bei glTF auch die zugehörigen Dateien auswählen. Alles bleibt auf deinem Gerät.</p>
           <button id="top-view-setup" class="wide" disabled>Draufsicht für Export festlegen…</button>
+          <div id="compare" class="compare" hidden>
+            <label class="file-button wide"><input id="compare-file" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2">⇄ Bearbeitete Version vergleichen…</label>
+            <div id="compare-controls" class="compare-controls" hidden>
+              <div class="compare-name" id="compare-name"></div>
+              <input id="compare-slider" type="range" min="0" max="1000" value="0" step="1" aria-label="Überblenden zwischen Original und Bearbeitung">
+              <div class="compare-labels"><span>Original</span><strong id="compare-value">0 %</strong><span>Bearbeitung</span></div>
+              <button id="compare-remove" class="wide">Vergleich entfernen</button>
+            </div>
+          </div>
           <div id="status" class="status">Lade einen GLB- oder glTF-Scan, um zu beginnen.</div>
         </div>
         <div class="section"><h2>02 · Routen</h2>
@@ -871,6 +881,7 @@ function updateUI(): void {
   element<HTMLButtonElement>('draw').disabled = !scan;
   element<HTMLButtonElement>('add-route').disabled = !scan;
   element<HTMLButtonElement>('top-view-setup').disabled = !scan;
+  element<HTMLElement>('compare').hidden = !scan;
   element<HTMLButtonElement>('undo').disabled = !history.length;
   element<HTMLButtonElement>('remove').disabled = !route?.points.length;
   element<HTMLButtonElement>('clear').disabled = !route?.points.length;
@@ -1597,6 +1608,7 @@ async function openScan(files: File[], handles?: FileSystemFileHandle[], quiet =
       disposeScan(loaded);
       throw new Error(`Der Scan passt nicht zum Projekt. Wähle den originalen Scan „${pendingProject.scanName}“ und seine zugehörigen Dateien.`);
     }
+    clearComparison();
     if (scan) { scene.remove(scan.root); disposeScan(scan); }
     for (const gfx of graphics.values()) disposeGraphics(gfx);
     graphics.clear();
@@ -1624,6 +1636,81 @@ async function openScan(files: File[], handles?: FileSystemFileHandle[], quiet =
     return true;
   } catch (error) { report(error); return false; }
 }
+
+// ---------------------------------------------------------------- before/after comparison
+
+/** An edited version of the loaded scan, morphed and faded in with the slider. */
+let comparison: Scan | null = null;
+/** Increased whenever a comparison starts or ends, so a slow preparation can notice it is outdated. */
+let comparisonToken = 0;
+const compareFile = element<HTMLInputElement>('compare-file');
+const compareSlider = element<HTMLInputElement>('compare-slider');
+
+function comparisonBlend(): number { return Number(compareSlider.value) / 1000; }
+
+function showComparisonBlend(): void {
+  if (!scan || !comparison) return;
+  applyBlend(scan.root, comparison.root, comparisonBlend());
+  element<HTMLElement>('compare-value').textContent = `${Math.round(comparisonBlend() * 100)} %`;
+}
+
+function clearComparison(): void {
+  comparisonToken++;
+  if (comparison) { scene.remove(comparison.root); disposeScan(comparison); comparison = null; }
+  if (scan) removeHeightMorph(scan.root);
+  element<HTMLElement>('compare-controls').hidden = true;
+}
+
+/** Load the edited version and prepare both scans so the slider can move between them. */
+async function openComparison(files: File[]): Promise<void> {
+  if (!scan) return;
+  clearComparison();
+  const token = comparisonToken;
+  const base = scan;
+  const outdated = () => token !== comparisonToken || scan !== base;
+  let edited: Scan | null = null;
+  try {
+    setStatus('Bearbeitete Version wird geladen…');
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    edited = await loadScan(files);
+    if (outdated()) { disposeScan(edited); return; }
+    if (!base.bounds.intersectsBox(edited.bounds)) {
+      throw new Error('Die beiden Scans überlappen nicht. Beide Versionen müssen im selben Koordinatensystem exportiert sein (gleicher Ausschnitt, gleiche Lage).');
+    }
+    const progress = (offset: number) => (fraction: number) => setStatus(`Höhenunterschiede werden berechnet… ${Math.round((offset + fraction) * 50)} %`);
+    const there = await addHeightMorph(base.root, edited.heightAt, progress(0), outdated);
+    if (outdated()) { disposeScan(edited); return; }
+    const back = await addHeightMorph(edited.root, base.heightAt, progress(1), outdated);
+    if (outdated()) { disposeScan(edited); return; }
+    comparison = edited;
+    edited = null;
+    scene.add(comparison.root);
+    element<HTMLElement>('compare-name').textContent = comparison.filename;
+    element<HTMLElement>('compare-controls').hidden = false;
+    showComparisonBlend();
+    const coverage = there.vertices ? there.covered / there.vertices : 0;
+    const raise = Math.max(there.maxRaise, back.maxLower);
+    const lower = Math.max(there.maxLower, back.maxRaise);
+    const summary = `Vergleich mit ${comparison.filename}: bis zu ${num(raise)} m aufgetragen und ${num(lower)} m abgetragen. Mit dem Regler zwischen Original und Bearbeitung wechseln. Routen und Profil beziehen sich weiter auf das Original.`;
+    if (coverage < 0.5) setStatus(`${summary} Achtung: nur ${Math.round(coverage * 100)} % des Originals liegen unter oder über der Bearbeitung. Prüfe, ob beide Scans dieselbe Lage haben.`, 'warn');
+    else setStatus(summary);
+  } catch (error) {
+    if (edited) disposeScan(edited);
+    if (scan === base && token === comparisonToken) removeHeightMorph(base.root);
+    report(error);
+  }
+}
+
+compareFile.addEventListener('change', async () => {
+  if (!compareFile.files?.length) return;
+  try { await openComparison(Array.from(compareFile.files)); } finally { compareFile.value = ''; }
+});
+compareSlider.addEventListener('input', showComparisonBlend);
+on('compare-remove', () => {
+  clearComparison();
+  compareSlider.value = '0';
+  if (scan) setStatus(`Vergleich entfernt. ${scan.filename} bleibt geöffnet.`);
+});
 
 // ---------------------------------------------------------------- export
 

@@ -30,8 +30,8 @@ export async function pickScanFiles(): Promise<FileSystemFileHandle[] | null> {
     return await picker.call(window, {
       multiple: true,
       types: [{
-        description: '3D-Scan (GLB oder glTF mit zugehörigen Dateien)',
-        accept: { 'model/gltf-binary': ['.glb'], 'model/gltf+json': ['.gltf'], 'application/octet-stream': ['.bin', '.ktx2'], 'image/*': ['.png', '.jpg', '.jpeg', '.webp'] },
+        description: '3D-Scan (GLB, glTF oder OBJ mit zugehörigen Dateien)',
+        accept: { 'model/gltf-binary': ['.glb'], 'model/gltf+json': ['.gltf'], 'model/obj': ['.obj'], 'model/mtl': ['.mtl'], 'application/octet-stream': ['.bin', '.ktx2'], 'image/*': ['.png', '.jpg', '.jpeg', '.webp'] },
       }],
     });
   } catch (error) {

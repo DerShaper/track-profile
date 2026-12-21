@@ -72,8 +72,9 @@ export interface DimensionGeometry {
   value: number;
 }
 
-function curveFor(points: Point2[]): CatmullRomCurve3 {
-  return new CatmullRomCurve3(points.map((p) => new Vector3(p.x, 0, p.z)), false, 'centripetal');
+/** Spline through the points; `closed` joins the last point back to the first (a loop). */
+function curveFor(points: Point2[], closed = false): CatmullRomCurve3 {
+  return new CatmullRomCurve3(points.map((p) => new Vector3(p.x, 0, p.z)), closed && points.length > 2, 'centripetal');
 }
 
 export function sampleRoute(
@@ -81,10 +82,11 @@ export function sampleRoute(
   spacing: number,
   heightAt: (x: number, z: number) => number | null,
   maxSamples = 20000,
+  closed = false,
 ): { samples: Sample[]; limited: boolean; spacing: number } {
   if (points.length < 2) return { samples: [], limited: false, spacing: 0 };
   if (!Number.isFinite(spacing) || spacing <= 0) throw new Error('Sampling spacing must be greater than zero.');
-  const curve = curveFor(points);
+  const curve = curveFor(points, closed);
   curve.arcLengthDivisions = Math.max(1000, points.length * 100);
   const length = curve.getLength();
   if (length < 1e-8) return { samples: [], limited: false, spacing: 0 };
@@ -101,19 +103,29 @@ export function sampleRoute(
 }
 
 /** Approximate distance along the spline at which each control point lies. */
-export function controlPointDistances(points: Point2[]): number[] {
+export function controlPointDistances(points: Point2[], closed = false): number[] {
   if (points.length < 2) return points.map(() => 0);
   const per = 100;
-  const lengths = curveFor(points).getLengths((points.length - 1) * per);
+  const loop = closed && points.length > 2;
+  const lengths = curveFor(points, loop).getLengths((loop ? points.length : points.length - 1) * per);
   return points.map((_, index) => lengths[index * per]);
 }
 
 /** Index at which a new control point should be inserted for a position `distance` along the route. */
-export function insertionIndex(controlDistances: number[], distance: number): number {
+export function insertionIndex(controlDistances: number[], distance: number, closed = false): number {
   const n = controlDistances.length;
   if (n < 2) return n;
   for (let k = 1; k < n; k++) if (distance <= controlDistances[k]) return k;
-  return n - 1;
+  // On a loop, the part after the last point leads back to the first: append there.
+  return closed ? n : n - 1;
+}
+
+/** Length of the spline (m); for a loop including the way back to the first point. */
+export function curveLength(points: Point2[], closed = false): number {
+  if (points.length < 2) return 0;
+  const curve = curveFor(points, closed);
+  curve.arcLengthDivisions = Math.max(1000, points.length * 100);
+  return curve.getLength();
 }
 
 export function measure(samples: Sample[], first: number, second: number): Measurement | null {

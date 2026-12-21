@@ -7,11 +7,11 @@ import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
 import { dimensionText, formatMetres, KIND_LABELS, num, ProfileChart } from './chart';
 import { ExportDialog, INSET_ASPECTS, type CameraChoice, type ExportRoutes, type InsetShape } from './export';
 import { TopViewDialog, type TopViewSetting } from './topview';
-import { BlueprintDialog, type PlanBounds } from './blueprintDialog';
-import { contours, detectBerms, detectFeatures, RoutePath, smoothGrid, withoutBerms, type Berm, type BlueprintRoute, type HeightGrid, type PlanPoint, type ProfileFeature } from './blueprint';
+import { BlueprintDialog, type BlueprintSourceRoute, type PlanBounds } from './blueprintDialog';
+import { contours, detectBerms, detectFeatures, RoutePath, smoothGrid, withoutBerms, mergeFeatures, type DetectedFeature, type RoutePlan, type PlanFeature, FEATURE_KINDS, type Berm, type BlueprintRoute, type HeightGrid, type PlanPoint, type ProfileFeature } from './blueprint';
 import { iconSvg } from './logo';
 import {
-  anchorDimension, controlPointDistances, DIMENSION_KINDS, insertionIndex, measure, reanchorDimension, sampleRoute,
+  anchorDimension, controlPointDistances, curveLength, DIMENSION_KINDS, insertionIndex, measure, reanchorDimension, sampleRoute,
   type Anchor,
   type Dimension, type DimensionKind, type Point2, type Sample,
 } from './profile';
@@ -72,6 +72,7 @@ app.innerHTML = `
         <div class="section"><h2>02 · Routen</h2>
           <div id="route-list" class="route-list"></div>
           <button id="add-route" class="wide" disabled>＋ Neue Route</button>
+          <div class="row route-tools"><button id="route-loop" disabled title="Route als Rundkurs schließen: vom letzten zurück zum ersten Punkt">⟲ Rundkurs</button><button id="route-reverse" disabled title="Fahrtrichtung der Route umkehren">⇄ Richtung</button><button id="pick-finish" disabled title="Ziellinie für den Streckenplan im Höhenprofil wählen">🏁 Ziel wählen</button></div>
           <div class="row mode-row"><button id="navigate">Navigieren</button><button id="draw" disabled>Zeichnen</button></div>
           <p>Drehen (ziehen), Verschieben (Rechtsklick + ziehen) und Zoomen (Mausrad) gehen immer. Im Zeichenmodus: Klick setzt einen Punkt, Klick auf die Linie fügt einen ein, Ziehen verschiebt einen Punkt, Punkt anklicken und Entf löscht ihn.</p>
           <div class="row"><button id="undo" disabled>Rückgängig</button><button id="remove" disabled>Punkt löschen</button><button id="clear" disabled>Leeren</button></div>
@@ -320,6 +321,10 @@ interface Route {
   labelAt?: number;
   /** Track width in metres, drawn as a translucent band along the route. 0 = no band. */
   width: number;
+  /** Loop (Rundkurs): the spline runs from the last point back to the first. */
+  closed?: boolean;
+  /** Track-map settings: start straight or track, finish line, features set by hand. */
+  plan?: RoutePlan;
 }
 interface RouteData { rev: number; spacing: number; maxSamples: number; samples: Sample[]; limited: boolean; effectiveSpacing: number; heights: (number | null)[] }
 /** Route sampled on the original scan, plus the comparison scan's heights at the same places. */
@@ -363,7 +368,7 @@ let activeId: string | null = null;
 let zero = 0;
 let spacing = 0.05;
 let mode: 'navigate' | 'draw' = 'draw';
-let selectionMode: 'none' | 'zero' | 'measure' = 'none';
+let selectionMode: 'none' | 'zero' | 'measure' | 'finish' = 'none';
 let dimensionTool = false;
 let history: Snapshot[] = [];
 let selectedPoint: number | null = null;
@@ -429,7 +434,7 @@ function routeData(route: Route, preview = false, blend = currentBlend()): Route
   const maxSamples = preview ? PREVIEW_SAMPLES : FULL_SAMPLES;
   let raw = dataCache.get(route.id);
   if (!raw || raw.rev !== route.rev || raw.spacing !== spacing || raw.maxSamples < maxSamples || raw.comparison !== comparison) {
-    const result = sampleRoute(route.points, spacing, scan.heightAt, maxSamples);
+    const result = sampleRoute(route.points, spacing, scan.heightAt, maxSamples, !!route.closed);
     const other = comparison;
     raw = {
       rev: route.rev, spacing, maxSamples, samples: result.samples, limited: result.limited && !preview,
@@ -464,6 +469,7 @@ function snapshot(): Snapshot {
     areas: areaTool.snapshot(),
     routes: routes.map((r) => ({
       id: r.id, name: r.name, color: r.color, visible: r.visible, labelAt: r.labelAt, width: r.width,
+      closed: r.closed, plan: r.plan ? structuredClone(r.plan) : undefined,
       points: r.points.map((p) => ({ ...p })),
       dimensions: r.dimensions.map((d) => ({ ...d, a: { ...d.a }, b: { ...d.b }, at: { ...d.at } })),
       selected: [...r.selected],
@@ -661,7 +667,8 @@ routeList.addEventListener('click', (event) => {
       remember();
       const copy = createRoute(`${route.name} (Kopie)`);
       Object.assign(copy, {
-        visible: true, width: route.width, labelAt: route.labelAt,
+        visible: true, width: route.width, labelAt: route.labelAt, closed: route.closed,
+        plan: route.plan ? structuredClone(route.plan) : undefined,
         points: route.points.map((p) => ({ ...p })),
         dimensions: route.dimensions.map((d) => ({ ...structuredClone(d), id: `dim-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}` })),
       });
@@ -723,6 +730,51 @@ routeList.addEventListener('focusout', (event) => {
   const route = routes.find((r) => r.id === target.closest<HTMLElement>('.route-item')?.dataset.id);
   if (route && target.dataset.action === 'name' && !route.name.trim()) { route.name = 'Unbenannte Route'; renderRouteList(); updateUI(); }
 });
+
+/** Rundkurs on or off: the spline joins the last point back to the first. */
+function setRouteClosed(route: Route, closed: boolean): void {
+  if (!!route.closed === closed || (closed && route.points.length < 3)) return;
+  remember();
+  route.closed = closed || undefined;
+  route.selected = [];
+  bump(route);
+  setStatus(closed ? `„${route.name}“ ist jetzt ein Rundkurs.` : `„${route.name}“ ist wieder eine offene Strecke.`);
+  refreshAll();
+}
+
+/**
+ * Reverses the direction of travel. The start stays where it is on a loop; finish line and features set
+ * by hand move along so they stay at the same places on the terrain.
+ */
+function reverseRoute(route: Route): void {
+  if (route.points.length < 2) return;
+  remember();
+  const samples = scan ? routeData(route).samples : [];
+  const length = samples.length ? samples[samples.length - 1].distance : 0;
+  const loop = !!route.closed && route.points.length > 2;
+  route.points = loop ? [route.points[0], ...route.points.slice(1).reverse()] : [...route.points].reverse();
+  const mirror = (d: number) => (loop ? (length - d + length) % length : length - d);
+  if (route.plan) {
+    const plan = route.plan;
+    route.plan = {
+      ...plan,
+      finishAt: plan.finishAt !== undefined ? mirror(plan.finishAt) : undefined,
+      // Left and right swap with the direction of travel.
+      edges: plan.edges ? { left: plan.edges.right, right: plan.edges.left } : undefined,
+      features: plan.features?.map((f) => {
+        const a = mirror(f.end);
+        const b = mirror(f.start);
+        return { ...f, start: Math.min(a, b), end: Math.max(a, b) };
+      }),
+    };
+  }
+  if (route.labelAt !== undefined) route.labelAt = 1 - route.labelAt;
+  route.selected = [];
+  selectedPoint = null;
+  bump(route);
+  setStatus(`Fahrtrichtung von „${route.name}“ umgekehrt.`);
+  refreshAll();
+}
 
 // ---------------------------------------------------------------- layers panel (3D viewport)
 
@@ -971,6 +1023,11 @@ function updateUI(): void {
   element<HTMLButtonElement>('save-project').disabled = !scan;
   element<HTMLButtonElement>('export').disabled = !valid.length;
   element<HTMLButtonElement>('blueprint').disabled = !valid.length;
+  element<HTMLButtonElement>('route-loop').disabled = !route || route.points.length < 3;
+  element<HTMLButtonElement>('route-loop').classList.toggle('active', !!route?.closed);
+  element<HTMLButtonElement>('route-reverse').disabled = !route || route.points.length < 2;
+  element<HTMLButtonElement>('pick-finish').disabled = !valid.length;
+  element<HTMLButtonElement>('pick-finish').classList.toggle('active', selectionMode === 'finish');
   dimKind.value = chart.dimensionKind;
   element<HTMLDivElement>('chart-empty').style.display = samples.length ? 'none' : 'grid';
   const chip = element<HTMLElement>('profile-route');
@@ -1180,9 +1237,10 @@ function lineInsertIndex(clientX: number, clientY: number): number | null {
   if (!bestSample) return null;
   const total = samples[samples.length - 1].distance;
   if (bestSample.distance < 1e-6 || bestSample.distance > total - 1e-6) return null;
-  const controlDistances = controlPointDistances(route.points);
-  const scale = total / (controlDistances[controlDistances.length - 1] || 1);
-  return insertionIndex(controlDistances.map((d) => d * scale), bestSample.distance);
+  const closed = !!route.closed && route.points.length > 2;
+  const controlDistances = controlPointDistances(route.points, closed);
+  const scale = total / ((closed ? curveLength(route.points, true) : controlDistances[controlDistances.length - 1]) || 1);
+  return insertionIndex(controlDistances.map((d) => d * scale), bestSample.distance, closed);
 }
 
 let drag: { index: number; startX: number; startY: number; x: number; y: number; moved: boolean } | null = null;
@@ -1364,6 +1422,10 @@ chart.onSelect = (index) => {
     zero = samples[index].height!;
     zeroInput.value = zero.toFixed(3);
     selectionMode = 'none';
+  } else if (selectionMode === 'finish') {
+    route.plan = { ...route.plan, finishAt: samples[index].distance };
+    selectionMode = 'none';
+    setStatus(`Ziellinie von „${route.name}“ bei ${formatMetres(samples[index].distance)} gesetzt (sichtbar im Streckenplan).`);
   } else if (selectionMode === 'measure') {
     if (route.selected.length === 2) route.selected = [];
     route.selected.push(index);
@@ -1456,6 +1518,9 @@ on('add-route', () => {
 on('undo', undo);
 on('remove', removeSelectedPoint);
 on('clear', () => { const route = activeRoute(); if (route?.points.length) { editPoints(route, () => { route.points = []; }); selectedPoint = null; refreshAll(); } });
+on('pick-finish', () => { selectionMode = selectionMode === 'finish' ? 'none' : 'finish'; updateUI(); });
+on('route-loop', () => { const route = activeRoute(); if (route) setRouteClosed(route, !route.closed); });
+on('route-reverse', () => { const route = activeRoute(); if (route) reverseRoute(route); });
 on('pick-zero', () => { selectionMode = selectionMode === 'zero' ? 'none' : 'zero'; updateUI(); });
 on('measure', () => { const route = activeRoute(); selectionMode = selectionMode === 'measure' ? 'none' : 'measure'; if (route) route.selected = []; updateUI(); });
 on('clear-measure', () => { const route = activeRoute(); if (route) route.selected = []; selectionMode = 'none'; updateUI(); });
@@ -1506,7 +1571,7 @@ spacingInput.addEventListener('change', () => {
 
 // ---------------------------------------------------------------- projects
 
-interface ProjectRoute { name: string; color: string; visible: boolean; points: Point2[]; dimensions: Dimension[]; selected: number[]; labelAt?: number; width?: number }
+interface ProjectRoute { name: string; color: string; visible: boolean; points: Point2[]; dimensions: Dimension[]; selected: number[]; labelAt?: number; width?: number; closed?: boolean; plan?: RoutePlan }
 interface Project {
   version: 2;
   scanName: string;
@@ -1595,7 +1660,7 @@ function projectFrom(value: unknown): Project {
     });
     const labelAt = isNumber(r.labelAt) ? Math.min(1, Math.max(0, r.labelAt)) : undefined;
     const width = isNumber(r.width) && r.width > 0 ? Math.min(r.width, 100) : undefined;
-    return { name: r.name.slice(0, 200), color: r.color, visible: r.visible, points: routePoints(r.points), dimensions, selected: selection(r.selected), labelAt, width };
+    return { name: r.name.slice(0, 200), color: r.color, visible: r.visible, points: routePoints(r.points), dimensions, selected: selection(r.selected), labelAt, width, closed: r.closed === true || undefined, plan: parsePlan(r.plan) };
   });
   const activeIndex = Number.isInteger(p.activeIndex) ? Math.max(0, Math.min(projectRoutes.length - 1, p.activeIndex as number)) : 0;
   const s = p.site as Record<string, unknown> | undefined;
@@ -1612,6 +1677,32 @@ function parseComparison(value: unknown): ProjectComparison | undefined {
   return { scanName: c.scanName.slice(0, 500), fingerprint: c.fingerprint, blend: Math.min(1, Math.max(0, c.blend)) };
 }
 
+/** Track-map settings of a route from a project file; anything invalid is left out. */
+function parsePlan(value: unknown): RoutePlan | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const v = value as Record<string, unknown>;
+  const plan: RoutePlan = {};
+  if (v.role === 'start') plan.role = 'start';
+  if (isNumber(v.finishAt) && v.finishAt >= 0) plan.finishAt = v.finishAt;
+  const edge = (value: unknown) => Array.isArray(value) && value.length > 1 ? routePoints(value) : undefined;
+  const e = v.edges as Record<string, unknown> | undefined;
+  if (e && typeof e === 'object' && (edge(e.left) || edge(e.right))) plan.edges = { left: edge(e.left), right: edge(e.right) };
+  if (Array.isArray(v.features)) {
+    plan.features = v.features.slice(0, 500).flatMap((item: unknown): PlanFeature[] => {
+      const f = item as Record<string, unknown> | null;
+      if (!f || !FEATURE_KINDS.includes(f.kind as PlanFeature['kind']) || !isNumber(f.start) || !isNumber(f.end) || !isNumber(f.height)) return [];
+      return [{
+        id: typeof f.id === 'string' ? f.id.slice(0, 60) : `pf-${Math.random().toString(36).slice(2, 9)}`,
+        kind: f.kind as PlanFeature['kind'], start: f.start, end: f.end, height: Math.max(0, Math.min(f.height, 50)),
+        name: typeof f.name === 'string' && f.name ? f.name.slice(0, 80) : undefined,
+        hidden: f.hidden === true || undefined,
+        count: isNumber(f.count) && f.count >= 1 ? Math.min(Math.round(f.count), 50) : undefined,
+        from: FEATURE_KINDS.includes(f.from as PlanFeature['kind']) ? f.from as PlanFeature['kind'] : undefined,
+      }];
+    });
+  }
+  return Object.keys(plan).length ? plan : undefined;
+}
 function applyProject(project: Project): void {
   if (!scan || !matchesScan(project.fingerprint, scan)) throw new Error(`Der Scan passt nicht zum Projekt. Wähle den originalen Scan „${project.scanName}“ und seine zugehörigen Dateien.`);
   spacing = project.spacing;
@@ -1621,7 +1712,7 @@ function applyProject(project: Project): void {
   routeCounter = 0;
   routes = project.routes.map((r) => {
     const route = createRoute(r.name);
-    Object.assign(route, { color: r.color, visible: r.visible, points: r.points, dimensions: r.dimensions, selected: [], labelAt: r.labelAt, width: r.width ?? 0 });
+    Object.assign(route, { color: r.color, visible: r.visible, points: r.points, dimensions: r.dimensions, selected: [], labelAt: r.labelAt, width: r.width ?? 0, closed: r.closed, plan: r.plan });
     const samples = routeData(route).samples;
     if (r.selected.every((i) => i < samples.length && samples[i].height !== null)) route.selected = r.selected;
     return route;
@@ -1682,7 +1773,7 @@ function currentProject(): Project | null {
     activeIndex: Math.max(0, routes.findIndex((r) => r.id === activeId)),
     areas: areaTool.areas.length ? areaTool.toProject() : undefined,
     areaFactors: areaTool.areas.length ? { ...areaTool.factors } : undefined,
-    routes: routes.map((r) => ({ name: r.name, color: r.color, visible: r.visible, points: r.points, dimensions: r.dimensions, selected: r.selected, labelAt: r.labelAt, width: r.width || undefined })),
+    routes: routes.map((r) => ({ name: r.name, color: r.color, visible: r.visible, points: r.points, dimensions: r.dimensions, selected: r.selected, labelAt: r.labelAt, width: r.width || undefined, closed: r.closed || undefined, plan: r.plan })),
     comparison: comparison ? { scanName: comparison.filename, fingerprint: comparison.fingerprint, blend: blendValue }
       : pendingComparison ?? undefined,
   };
@@ -2284,7 +2375,8 @@ const blueprintCache = new Map<string, { key: string; features: ProfileFeature[]
 /** Terrain height at a plan point (x = model x, y = -model z), as shown with the comparison slider. */
 const planHeight = (p: PlanPoint) => surfaceHeight(p.x, -p.y);
 
-function blueprintRoute(route: Route, defaultWidth: number, minHeight: number): BlueprintRoute | null {
+/** A route for the track map: geometry, settings and its recognised plus hand-set features. */
+function blueprintRoute(route: Route, defaultWidth: number, minHeight: number): BlueprintSourceRoute | null {
   const data = routeData(route);
   if (data.samples.length < 2) return null;
   const width = route.width > 0 ? route.width : defaultWidth;
@@ -2297,7 +2389,33 @@ function blueprintRoute(route: Route, defaultWidth: number, minHeight: number): 
     cached = { key, features, berms };
     blueprintCache.set(route.id, cached);
   }
-  return { id: route.id, name: route.name, width, points, features: cached.features.map((f) => ({ ...f, no: 0, name: '' })), berms: cached.berms };
+  const detected: DetectedFeature[] = [
+    ...cached.features.map((f) => ({ kind: f.kind, start: f.start, end: f.end, height: f.height, count: f.kind === 'whoops' || f.kind === 'rhythm' ? f.crests : 0 })),
+    ...cached.berms.map((b) => ({ kind: 'berm' as const, start: b.start, end: b.end, height: Math.tan((b.angle * Math.PI) / 180) * width, count: 0 })),
+  ];
+  return {
+    id: route.id, name: route.name, width, points, closed: !!route.closed && route.points.length > 2,
+    role: route.plan?.role ?? 'track', finishAt: route.plan?.finishAt,
+    edges: route.plan?.edges ? {
+      left: route.plan.edges.left?.map((p) => ({ x: p.x, y: -p.z })),
+      right: route.plan.edges.right?.map((p) => ({ x: p.x, y: -p.z })),
+    } : undefined,
+    merged: mergeFeatures(detected, route.plan?.features ?? []),
+  };
+}
+
+/** Height of a feature set by hand: the highest point between its ends above the line joining them. */
+function profileHeight(route: Route, start: number, end: number): number {
+  const samples = routeData(route).samples.filter((s) => s.height !== null && s.distance >= start && s.distance <= end);
+  if (samples.length < 2) return 1;
+  const a = samples[0];
+  const b = samples[samples.length - 1];
+  let best = 0;
+  for (const s of samples) {
+    const t = (s.distance - a.distance) / Math.max(b.distance - a.distance, 1e-6);
+    best = Math.max(best, s.height! - (a.height! + (b.height! - a.height!) * t));
+  }
+  return best;
 }
 
 /** Heights on a regular grid over a plan rectangle, for contour lines (at most about 90,000 rays). */
@@ -2317,7 +2435,7 @@ function heightGrid(bounds: PlanBounds): HeightGrid {
 }
 
 /** The scan straight from above (orthographic) over a plan rectangle, as a light grey JPEG. */
-function scanFromAbove(bounds: PlanBounds): { href: string; topLeft: PlanPoint; topRight: PlanPoint; bottomLeft: PlanPoint; opacity: number } | null {
+function scanFromAbove(bounds: PlanBounds, color = false): { href: string; topLeft: PlanPoint; topRight: PlanPoint; bottomLeft: PlanPoint; opacity: number } | null {
   if (!scan) return null;
   const w = bounds.maxX - bounds.minX;
   const d = bounds.maxY - bounds.minY;
@@ -2360,11 +2478,11 @@ function scanFromAbove(bounds: PlanBounds): { href: string; topLeft: PlanPoint; 
     scene.background = saved.background;
     renderer.render(scene, camera);
   }
-  // Grey and light, so the drawing stays readable on top of it.
+  // Grey and light, so the drawing stays readable on top of it (unless the colours are wanted for drawing edges).
   const ctx = out.getContext('2d')!;
   const image = ctx.getImageData(0, 0, width, height);
   const px = image.data;
-  for (let i = 0; i < px.length; i += 4) {
+  for (let i = 0; !color && i < px.length; i += 4) {
     const grey = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
     const light = 255 - (255 - grey) * 0.45;
     px[i] = px[i + 1] = px[i + 2] = light;
@@ -2381,7 +2499,7 @@ function scanFromAbove(bounds: PlanBounds): { href: string; topLeft: PlanPoint; 
 
 const blueprintDialog = new BlueprintDialog({
   input: ({ defaultWidth, minHeight, allRoutes, areas }) => ({
-    routes: routes.filter((r) => allRoutes || r.visible).map((r) => blueprintRoute(r, defaultWidth, minHeight)).filter((r): r is BlueprintRoute => !!r),
+    routes: routes.filter((r) => allRoutes || r.visible).map((r) => blueprintRoute(r, defaultWidth, minHeight)).filter((r): r is BlueprintSourceRoute => !!r),
     areas: areas ? areaTool.areas.map((a) => ({ name: a.name, points: a.points.map((p) => ({ x: p.x, y: -p.z })) })) : [],
   }),
   contours: (bounds, interval) => {
@@ -2394,7 +2512,15 @@ const blueprintDialog = new BlueprintDialog({
       points: c.points.map((p) => ({ x: p.x, y: -p.z })),
     }));
   },
-  background: (bounds) => scanFromAbove(bounds),
+  background: (bounds, color) => scanFromAbove(bounds, color),
+  changePlan: (routeId, change) => {
+    const route = routes.find((r) => r.id === routeId);
+    if (!route) return;
+    route.plan = change(structuredClone(route.plan ?? {}));
+  },
+  setClosed: (routeId, closed) => { const route = routes.find((r) => r.id === routeId); if (route) setRouteClosed(route, closed); },
+  reverse: (routeId) => { const route = routes.find((r) => r.id === routeId); if (route) reverseRoute(route); },
+  profileHeight: (routeId, start, end) => { const route = routes.find((r) => r.id === routeId); return route ? profileHeight(route, start, end) : 1; },
   site: () => ({ ...site }),
   zero: () => zero,
   fileName: () => site.name.trim() || scan?.filename.replace(/\.[^.]+$/, '') || 'Streckenplan',

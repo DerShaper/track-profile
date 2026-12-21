@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { buildBlueprint, contours, detectBerms, detectFeatures, RoutePath, simplify, toDxf, toSvg, type BlueprintOptions, type RouteSample } from '../src/blueprint';
+import { buildBlueprint, contours, detectBerms, detectFeatures, featureTemplate, mergeFeatures, RoutePath, simplify, toDxf, toSvg, type BlueprintOptions, type BlueprintRoute, type RouteSample } from '../src/blueprint';
+import { curveLength, insertionIndex, sampleRoute } from '../src/profile';
 
 /** Straight route along x with the given height function. */
 function straight(length: number, height: (d: number) => number, step = 0.05): RouteSample[] {
@@ -99,11 +100,10 @@ describe('contours', () => {
 });
 
 describe('sheet', () => {
-  const route = {
-    id: 'r', name: 'Line A', width: 2,
+  const route: BlueprintRoute = {
+    id: 'r', name: 'Line A', width: 2, closed: false, role: 'track',
     points: straight(60, () => 0).map((s) => ({ x: s.x, y: 0, distance: s.distance })),
-    features: [{ ...detectFeatures(straight(60, bump(20, 3, 4, 5, 1.5)))[0], no: 1, name: 'Table' }],
-    berms: [],
+    features: [{ kind: 'table', start: 20, end: 32, height: 1.5, count: 0, no: 1, name: 'Table' }, { kind: 'whoops', start: 40, end: 50, height: 0.5, count: 4, no: 2, name: 'Whoops' }],
   };
   const input = { routes: [route], areas: [], contours: [], zeroNote: 'Höhen relativ zur lokalen Null' };
 
@@ -156,5 +156,61 @@ describe('features in berms', () => {
     const f = { start: 10, end: 20, breaks: [], height: 0.8, crests: 1, kind: 'wave' as const };
     expect(withoutBerms([f], [{ start: 9, end: 22, side: 1, angle: 25 }])).toHaveLength(0);
     expect(withoutBerms([f], [{ start: 30, end: 40, side: 1, angle: 25 }])).toHaveLength(1);
+  });
+});
+
+describe('route settings and features set by hand', () => {
+  it('replaces a recognised feature with the one set by hand at the same place', () => {
+    const detected = [{ kind: 'wave' as const, start: 10, end: 16, height: 0.8, count: 0 }, { kind: 'kicker' as const, start: 30, end: 34, height: 1, count: 0 }];
+    const merged = mergeFeatures(detected, [{ id: 'a', kind: 'table', start: 9, end: 17, height: 1.2, name: 'Big Table' }]);
+    expect(merged.map((m) => m.feature.kind)).toEqual(['table', 'kicker']);
+    expect(merged[0].edit?.id).toBe('a');
+    const hidden = mergeFeatures(detected, [{ id: 'b', kind: 'kicker', start: 30, end: 34, height: 1, hidden: true }]);
+    expect(hidden.find((m) => m.feature.start === 30)?.hidden).toBe(true);
+    // A jump set by hand in a curve keeps the recognised berm there.
+    const berm = { kind: 'berm' as const, start: 40, end: 60, height: 1, count: 0 };
+    expect(mergeFeatures([berm], [{ id: 'c', kind: 'table', start: 45, end: 55, height: 1 }]).map((m) => m.feature.kind)).toEqual(['berm', 'table']);
+    // Turning the berm itself into something else replaces it.
+    expect(mergeFeatures([berm], [{ id: 'd', kind: 'wave', start: 40, end: 60, height: 1, from: 'berm' }]).map((m) => m.feature.kind)).toEqual(['wave']);
+  });
+
+  it('draws each feature type with its own outline', () => {
+    expect(featureTemplate('kicker', 4)).toHaveLength(1);
+    expect(featureTemplate('gap', 10)).toHaveLength(2);
+    // Double: two crests with heavy lip lines.
+    expect(featureTemplate('double', 10)[0].filter((e) => e.heavy)).toHaveLength(2);
+    // Whoops: one crest per bump.
+    expect(featureTemplate('whoops', 10, 5)[0].filter((e) => e.e === 1)).toHaveLength(5);
+    expect(featureTemplate('berm', 10)).toHaveLength(0);
+  });
+
+  it('samples a loop back to its first point', () => {
+    const square = [{ x: 0, z: 0 }, { x: 10, z: 0 }, { x: 10, z: 10 }, { x: 0, z: 10 }];
+    const open = sampleRoute(square, 0.1, () => 0).samples;
+    const loop = sampleRoute(square, 0.1, () => 0, 20000, true).samples;
+    expect(loop[loop.length - 1].x).toBeCloseTo(0, 3);
+    expect(loop[loop.length - 1].z).toBeCloseTo(0, 3);
+    expect(loop[loop.length - 1].distance).toBeGreaterThan(open[open.length - 1].distance + 8);
+    expect(curveLength(square, true)).toBeCloseTo(loop[loop.length - 1].distance, 0);
+    // Clicking the closing part of a loop appends a point.
+    expect(insertionIndex([0, 10, 20, 30], 35, true)).toBe(4);
+    expect(insertionIndex([0, 10, 20, 30], 35)).toBe(3);
+  });
+
+  it('draws a loop with a chequered finish line and a start straight with a gate', () => {
+    const ring = Array.from({ length: 361 }, (_, i) => {
+      const a = (i / 360) * Math.PI * 2;
+      return { x: 20 * Math.cos(a), y: 20 * Math.sin(a), distance: 20 * a };
+    });
+    const loop: BlueprintRoute = { id: 'l', name: 'Loop', width: 3, closed: true, role: 'track', finishAt: 30, points: ring, features: [{ kind: 'berm', start: 10, end: 25, height: 1, count: 0, no: 0, name: 'Anlieger' }] };
+    const start: BlueprintRoute = { id: 's', name: 'Startgerade', width: 6, closed: false, role: 'start', points: straight(15, () => 0).map((p) => ({ x: 20 + p.x, y: -15, distance: p.distance })), features: [] };
+    const bp = buildBlueprint({ routes: [loop, start], areas: [], contours: [], zeroNote: '' }, OPTIONS);
+    const svg = toSvg(bp);
+    expect(svg).toContain('>ZIEL<');
+    expect(svg).toContain('>START<');
+    expect(svg).not.toContain('START / ZIEL');
+    expect(bp.plan.filter((p) => p.t === 'fill' && p.layer === 'START_ZIEL').length).toBeGreaterThan(2);
+    // Berm: a closed half-moon outline on the BOESCHUNG layer.
+    expect(bp.plan.some((p) => p.t === 'line' && p.layer === 'BOESCHUNG' && p.closed)).toBe(true);
   });
 });

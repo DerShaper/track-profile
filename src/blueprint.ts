@@ -16,16 +16,25 @@ export interface RouteSample { x: number; z: number; distance: number; height: n
 
 // ---------------------------------------------------------------- profile analysis
 
-export type FeatureKind = 'kicker' | 'table' | 'double' | 'wave' | 'whoops' | 'rhythm';
+export type FeatureKind = 'kicker' | 'table' | 'double' | 'triple' | 'gap' | 'stepup' | 'stepdown' | 'wave' | 'rhythm' | 'whoops' | 'drop' | 'berm' | 'other';
 
+/** Feature types in the order offered in the dialog, with their German names. */
 export const FEATURE_NAMES: Record<FeatureKind, string> = {
   kicker: 'Sprung',
   table: 'Table',
   double: 'Double',
+  triple: 'Triple',
+  gap: 'Gap',
+  stepup: 'Step-up',
+  stepdown: 'Step-down',
   wave: 'Welle',
-  whoops: 'Whoops',
   rhythm: 'Wellen',
+  whoops: 'Whoops',
+  drop: 'Drop',
+  berm: 'Anlieger',
+  other: 'Sonstiges',
 };
+export const FEATURE_KINDS = Object.keys(FEATURE_NAMES) as FeatureKind[];
 
 /** An edge across the track: distance along the route and height above the surrounding ground there. */
 export interface BreakLine { d: number; e: number }
@@ -327,6 +336,55 @@ export function withoutBerms(features: ProfileFeature[], berms: Berm[]): Profile
   });
 }
 
+/** A feature set or changed by hand in the track-map dialog (saved with the route). */
+export interface PlanFeature {
+  id: string;
+  kind: FeatureKind;
+  start: number;
+  end: number;
+  height: number;
+  name?: string;
+  /** Left out of the plan (also hides a recognised feature at the same place). */
+  hidden?: boolean;
+  count?: number;
+  /** Type of the recognised feature this one was made from (it replaces that one). */
+  from?: FeatureKind;
+}
+
+/** Track-map settings of a route, saved with the project. */
+export interface RoutePlan {
+  role?: 'track' | 'start';
+  /** Finish line, metres along the route. */
+  finishAt?: number;
+  features?: PlanFeature[];
+}
+
+export type DetectedFeature = Omit<BlueprintFeature, 'no' | 'name'>;
+export interface MergedFeature { feature: DetectedFeature & { name?: string }; hidden: boolean; edit: PlanFeature | null }
+
+/** Share of the shorter of two stretches that the other one covers. */
+function overlapShare(a: { start: number; end: number }, b: { start: number; end: number }): number {
+  const overlap = Math.min(a.end, b.end) - Math.max(a.start, b.start);
+  return overlap / Math.max(Math.min(a.end - a.start, b.end - b.start), 1e-6);
+}
+
+/**
+ * Recognised features plus the ones set by hand. A feature set by hand replaces a recognised one at the
+ * same place (overlapping by more than half), so changing the type of a recognised feature sticks.
+ */
+export function mergeFeatures(detected: DetectedFeature[], edits: PlanFeature[]): MergedFeature[] {
+  // Berms and jumps can share a stretch of track; an edit replaces only its own kind (or the one it came from).
+  const isBerm = (k?: FeatureKind) => k === 'berm';
+  const replaces = (d: DetectedFeature, e: PlanFeature) => overlapShare(d, e) > 0.5 && (isBerm(d.kind) === isBerm(e.kind) || (e.from !== undefined && isBerm(d.kind) === isBerm(e.from)));
+  const result: MergedFeature[] = detected
+    .filter((d) => !edits.some((e) => replaces(d, e)))
+    .map((feature) => ({ feature, hidden: false, edit: null }));
+  for (const e of edits) {
+    result.push({ feature: { kind: e.kind, start: Math.min(e.start, e.end), end: Math.max(e.start, e.end), height: e.height, count: e.count ?? 0, name: e.name }, hidden: !!e.hidden, edit: e });
+  }
+  return result.sort((a, b) => a.feature.start - b.feature.start);
+}
+
 // ---------------------------------------------------------------- contour lines
 
 export interface HeightGrid {
@@ -485,8 +543,15 @@ export const PAPERS = { A4: [297, 210], A3: [420, 297], A2: [594, 420], A1: [841
 export type Paper = keyof typeof PAPERS;
 export const SCALES = [50, 100, 200, 250, 500, 750, 1000, 1500, 2000, 2500, 5000, 10000];
 
-export interface BlueprintFeature extends ProfileFeature {
-  /** Running number on the sheet. */
+export interface BlueprintFeature {
+  kind: FeatureKind;
+  start: number;
+  end: number;
+  /** Height above the surrounding ground (m); for berms the height of the outer edge. */
+  height: number;
+  /** Number of bumps (whoops, waves), 0 = from the length. */
+  count: number;
+  /** Running number on the sheet (0 = no number, e.g. berms). */
   no: number;
   name: string;
 }
@@ -498,8 +563,13 @@ export interface BlueprintRoute {
   width: number;
   /** Route in plan coordinates (before rotation): x = model x, y = -model z. */
   points: { x: number; y: number; distance: number }[];
+  /** Loop: the route ends where it starts. */
+  closed: boolean;
+  /** 'start': a start straight leading into the track (start gate, no finish). */
+  role: 'track' | 'start';
+  /** Finish line, metres along the route (default: the end, or the start of a loop). */
+  finishAt?: number;
   features: BlueprintFeature[];
-  berms: Berm[];
 }
 
 export interface BlueprintOptions {
@@ -595,14 +665,14 @@ export function buildBlueprint(input: BlueprintInput, o: BlueprintOptions): Blue
     ext.minY = Math.min(ext.minY, p.y - r); ext.maxY = Math.max(ext.maxY, p.y + r);
   };
   input.routes.forEach((route, k) => {
-    const extra = Math.max(0, ...route.features.map((f) => f.height * o.flank));
+    const extra = Math.max(0, ...route.features.map((f) => (f.kind === 'berm' ? bermBulge(f, route.width) : f.height * o.flank)));
     for (const p of paths[k].p) grow(p, route.width / 2 + extra);
   });
   for (const area of input.areas) for (const p of area.points) grow(rotate(p));
   if (!Number.isFinite(ext.minX)) { ext.minX = ext.minY = -10; ext.maxX = ext.maxY = 10; }
 
   // Sheet layout: frame with a strip along the bottom for the title block and the feature table.
-  const features = o.features ? input.routes.flatMap((r) => r.features.map((f) => ({ route: r, f }))) : [];
+  const features = o.features ? input.routes.flatMap((r) => r.features.filter((f) => f.no > 0).map((f) => ({ route: r, f }))) : [];
   const tableRows = o.featureTable ? features.length : 0;
   const ROW = 4.2;
   const strip = 42;
@@ -654,11 +724,13 @@ export function buildBlueprint(input: BlueprintInput, o: BlueprintOptions): Blue
 
   // Simplification tolerance for edges: 0.05 mm on paper.
   const tol = mm(0.05);
+  const hasStartStraight = input.routes.some((r) => r.role === 'start');
   input.routes.forEach((route, r) => {
     const path = paths[r];
     if (path.d.length < 2) return;
     const half = route.width / 2;
     const L = path.length;
+    const isStart = route.role === 'start';
     const step = Math.max(Math.min(0.25, L / 400), mm(0.4), 0.05);
     const stations: number[] = [];
     for (let s = 0; s < L; s += step) stations.push(s);
@@ -666,28 +738,49 @@ export function buildBlueprint(input: BlueprintInput, o: BlueprintOptions): Blue
     const leftEdge = stations.map((s) => path.offset(s, half));
     const rightEdge = stations.map((s) => path.offset(s, -half));
     const centre = stations.map((s) => path.at(s));
-    line('KONTUR', simplify(leftEdge, tol));
-    line('KONTUR', simplify(rightEdge, tol));
-    line('MITTELLINIE', simplify(centre, tol));
-    // Ends of the track.
-    line('KONTUR', [leftEdge[0], rightEdge[0]]);
-    line('KONTUR', [leftEdge[leftEdge.length - 1], rightEdge[rightEdge.length - 1]]);
-
-    // Start and finish: heavy line across with a label before / after it.
-    const startDir = path.dir(0, 1.5);
-    const endDir = path.dir(L, 1.5);
-    const across = (s: number, extra: number) => [path.offset(s, half + mm(extra)), path.offset(s, -half - mm(extra))];
-    const startAt = Math.min(mm(1.2), L / 4);
-    line('START_ZIEL', across(startAt, 1.5));
-    line('START_ZIEL', across(Math.max(L - mm(1.2), L * 0.75), 1.5));
+    line('KONTUR', simplify(leftEdge, tol), route.closed);
+    line('KONTUR', simplify(rightEdge, tol), route.closed);
+    if (!isStart) line('MITTELLINIE', simplify(centre, tol), route.closed);
+    // Open ends of the track (a start straight runs into the track at its end).
+    if (!route.closed) {
+      line('KONTUR', [leftEdge[0], rightEdge[0]]);
+      if (!isStart) line('KONTUR', [leftEdge[leftEdge.length - 1], rightEdge[rightEdge.length - 1]]);
+    }
     const behind = (p: PlanPoint, dir: PlanPoint, by: number) => ({ x: p.x - dir.x * by, y: p.y - dir.y * by });
-    const startText = behind(path.at(0), startDir, mm(3.5));
-    text('TEXT', startText, 'START', 3, readable({ x: -startDir.y, y: startDir.x }), 'center', true, true);
-    const endText = behind(path.at(L), endDir, -mm(3.5));
-    text('TEXT', endText, 'ZIEL', 3, readable({ x: -endDir.y, y: endDir.x }), 'center', true, true);
-    // Direction of travel: an arrow on the centre line shortly after the start.
-    const arrowAt = Math.min(L * 0.5, Math.max(mm(10), 2));
-    arrow(plan, path.at(arrowAt), path.dir(arrowAt), mm(5), mm(1.2));
+    const acrossText = (dir: PlanPoint) => readable({ x: -dir.y, y: dir.x });
+
+    if (isStart) {
+      // Start gate: a heavy line across with the gate stalls behind it.
+      const at = Math.min(mm(1.5), L / 4);
+      line('START_ZIEL', [path.offset(at, half), path.offset(at, -half)]);
+      const stalls = Math.max(2, Math.round(route.width / 1));
+      for (let i = 1; i < stalls; i++) {
+        const off = -half + (route.width * i) / stalls;
+        line('START_ZIEL', [path.offset(at, off), path.offset(at + Math.min(1.5, L / 4), off)], false, 0.25);
+      }
+      const d0 = path.dir(0, 1.5);
+      text('TEXT', behind(path.at(0), d0, mm(3.5)), 'START', 3, acrossText(d0), 'center', true, true);
+    } else {
+      const finish = route.finishAt !== undefined ? Math.min(Math.max(route.finishAt, 0), L) : route.closed ? 0 : L;
+      if (!route.closed) {
+        // Start line unless a start straight leads in.
+        const d0 = path.dir(0, 1.5);
+        line('START_ZIEL', [path.offset(Math.min(mm(1.2), L / 4), half + mm(1.5)), path.offset(Math.min(mm(1.2), L / 4), -half - mm(1.5))]);
+        if (!hasStartStraight) text('TEXT', behind(path.at(0), d0, mm(3.5)), 'START', 3, acrossText(d0), 'center', true, true);
+      }
+      // Finish: a chequered line across the track.
+      const fs = route.closed ? finish : Math.min(Math.max(finish, mm(1.5)), L - mm(1.5) > mm(1.5) ? L - mm(1.5) : L / 2);
+      chequer(plan, path, fs, half, mm(1.1));
+      const fd = path.dir(fs, 1.5);
+      const label = route.closed && !hasStartStraight ? 'START / ZIEL' : 'ZIEL';
+      const side = sideWithRoom(route, fs);
+      const labelWidth = textWidth(label, 3, true);
+      text('TEXT', path.offset(fs, side * (half + mm(2.5 + labelWidth / 2))), label, 3, acrossText(fd), 'center', true, true);
+      // Direction of travel: an arrow on the centre line after the start (or the finish line of a loop).
+      const from = route.closed ? fs : 0;
+      const arrowAt = (from + Math.min(L * 0.5, Math.max(mm(10), 2))) % L;
+      arrow(plan, path.at(arrowAt), path.dir(arrowAt), mm(5), mm(1.2));
+    }
 
     // Route name, beside the track a little after the start.
     const nameAt = Math.min(L * 0.5, Math.max(mm(24), 4));
@@ -696,7 +789,7 @@ export function buildBlueprint(input: BlueprintInput, o: BlueprintOptions): Blue
     text('TEXT', path.offset(nameAt, nameSide * (half + mm(4))), route.name, 3.5, readable(nameDir), 'center', true, true);
 
     // Stations: a short tick across the centre line with the distance.
-    if (o.stations > 0) {
+    if (o.stations > 0 && !isStart) {
       for (let s = o.stations; s < L - mm(4); s += o.stations) {
         const n = path.left(s);
         const p = path.at(s);
@@ -708,49 +801,21 @@ export function buildBlueprint(input: BlueprintInput, o: BlueprintOptions): Blue
       }
     }
 
-    // Berms: slope hatching outward from the raised edge.
-    if (o.berms) {
-      for (const berm of route.berms) {
-        const edge = half * berm.side;
-        const spacing = mm(1.6);
-        let alt = 0;
-        for (let s = berm.start; s <= berm.end + 1e-9; s += spacing) {
-          const n = path.left(s);
-          const p = path.offset(s, edge);
-          const len = mm(alt++ % 2 ? 1.2 : 2.6);
-          line('BOESCHUNG', [p, { x: p.x + n.x * berm.side * len, y: p.y + n.y * berm.side * len }]);
-        }
-        const mid = (berm.start + berm.end) / 2;
-        text('TEXT', path.offset(mid, berm.side * (half + mm(5.5))), `Anlieger ${formatNumber(berm.angle, 0)}°`, 2.2, readable(path.dir(mid, 2)), 'center');
-      }
-    }
-
-    // Features: an outline that widens with the height (side slopes) and a line across at every edge.
-    if (o.features) {
-      for (const f of route.features) {
-        const left: PlanPoint[] = [];
-        const right: PlanPoint[] = [];
-        for (const b of f.breaks) {
-          const w = half + b.e * o.flank;
-          const l = path.offset(b.d, w);
-          const rr = path.offset(b.d, -w);
-          left.push(l);
-          right.push(rr);
-          line('FEATURES', [l, rr]);
-        }
-        line('FEATURES', [...left, ...right.reverse()], true);
-        if (o.featureLabels) {
-          const mid = (f.start + f.end) / 2;
-          const side = sideWithRoom(route, mid);
-          const out = half + f.height * o.flank + mm(3.5);
-          text('TEXT', path.offset(mid, side * out), `${f.no} ${f.name}`, 2.5, readable(path.dir(mid, Math.max(1, (f.end - f.start) / 2))), 'center', true, true);
-        }
+    const shown = route.features.filter((f) => (f.kind === 'berm' ? o.berms : o.features));
+    for (const f of shown) {
+      const extent = drawFeature(plan, path, half, f, o.flank, mm);
+      if (o.featureLabels && f.kind !== 'berm' && f.no > 0) {
+        const mid = (f.start + f.end) / 2;
+        const side = sideWithRoom(route, mid);
+        const out = half + extent + mm(3.5);
+        text('TEXT', path.offset(mid, side * out), `${f.no} ${f.name}`, 2.5, readable(path.dir(mid, Math.max(1, (f.end - f.start) / 2))), 'center', true, true);
       }
     }
 
     // Dimensions: length of each feature and the distance between features, where the track runs straight.
     if (o.dimensions) {
-      const marks = [0, ...(o.features ? route.features.flatMap((f) => [f.start, f.end]) : []), L];
+      const dimFeatures = o.features ? shown.filter((f) => f.kind !== 'berm').sort((a, b) => a.start - b.start) : [];
+      const marks = [0, ...dimFeatures.flatMap((f) => [f.start, f.end]), L];
       for (let i = 0; i < marks.length - 1; i++) {
         const a = marks[i];
         const b = marks[i + 1];
@@ -764,12 +829,12 @@ export function buildBlueprint(input: BlueprintInput, o: BlueprintOptions): Blue
         for (let s = a; s <= b; s += Math.max((b - a) / 40, 0.05)) { const q = path.at(s); arc += Math.hypot(q.x - prev.x, q.y - prev.y); prev = q; }
         arc += Math.hypot(pb.x - prev.x, pb.y - prev.y);
         if (chord * k < 7 || chord / Math.max(arc, 1e-9) < 0.985) continue;
-        const isFeature = i % 2 === 1 && o.features && i < marks.length - 2;
+        const isFeature = i % 2 === 1 && i < marks.length - 2;
         const mid = (a + b) / 2;
         // Feature lengths on one side, distances on the other, outside the outline.
         const prefer = sideWithRoom(route, mid);
         const side = isFeature ? prefer : -prefer;
-        const outline = isFeature ? Math.max(0, ...route.features.filter((f) => f.start === a).map((f) => f.height * o.flank)) : 0;
+        const outline = isFeature ? Math.max(0, ...dimFeatures.filter((f) => f.start === a).map((f) => f.height * o.flank)) : 0;
         const off = half + outline + mm(isFeature ? 8 : 7);
         dimension(plan, path.offset(a, side * half), path.offset(b, side * half), path.left(mid, (b - a) / 2), side * (off - half), chord, k);
       }
@@ -883,6 +948,125 @@ export function buildBlueprint(input: BlueprintInput, o: BlueprintOptions): Blue
     };
     return probe(1) >= probe(-1) ? 1 : -1;
   }
+}
+
+/** An edge across a feature: position (0–1 along it), height (0–1 of the feature height), drawn across or not, heavy. */
+interface Edge { t: number; e: number; line?: boolean; heavy?: boolean }
+
+/** Bumps one after the other: pointed (whoops, doubles) or rounded (waves). */
+function bumps(n: number, rounded: boolean, heavy = false): Edge[] {
+  const edges: Edge[] = [{ t: 0, e: 0 }];
+  for (let i = 0; i < n; i++) {
+    const a = i / n;
+    const b = (i + 1) / n;
+    if (rounded) {
+      for (let j = 1; j <= 8; j++) edges.push({ t: a + ((b - a) * j) / 8, e: Math.sin((Math.PI * j) / 8), line: j === 8 });
+    } else {
+      edges.push({ t: (a + b) / 2, e: 1, heavy }, { t: b, e: 0 });
+    }
+  }
+  return edges;
+}
+
+/** Outline of each feature type as chains of edges; every chain is drawn as one closed outline. */
+export function featureTemplate(kind: FeatureKind, length: number, count = 0): Edge[][] {
+  const n = (fallback: number) => Math.max(1, count || fallback);
+  switch (kind) {
+    case 'kicker': return [[{ t: 0, e: 0 }, { t: 1, e: 1, heavy: true }]];
+    case 'table': return [[{ t: 0, e: 0 }, { t: 0.3, e: 1, heavy: true }, { t: 0.65, e: 1 }, { t: 1, e: 0 }]];
+    case 'double': return [bumps(2, false, true)];
+    case 'triple': return [bumps(3, false, true)];
+    case 'gap': return [[{ t: 0, e: 0 }, { t: 0.35, e: 1, heavy: true }], [{ t: 0.65, e: 1, heavy: true }, { t: 1, e: 0 }]];
+    case 'stepup': return [[{ t: 0, e: 0 }, { t: 0.35, e: 0.6, heavy: true }], [{ t: 0.6, e: 1, heavy: true }, { t: 1, e: 1 }]];
+    case 'stepdown': return [[{ t: 0, e: 0 }, { t: 0.35, e: 1, heavy: true }], [{ t: 0.65, e: 0.6, heavy: true }, { t: 1, e: 0 }]];
+    case 'wave': return [bumps(1, true)];
+    case 'rhythm': return [bumps(n(Math.round(length / 5)), true)];
+    case 'whoops': return [bumps(n(Math.max(3, Math.round(length / 2.5))), false)];
+    case 'drop': return [[{ t: 0, e: 1 }, { t: 0.6, e: 1, heavy: true }]];
+    case 'other': return [[{ t: 0, e: 1 }, { t: 1, e: 1 }]];
+    case 'berm': return [];
+  }
+}
+
+/** How far a berm's half-moon reaches beyond the track edge (m). */
+function bermBulge(f: BlueprintFeature, width: number): number {
+  return Math.max(1.2, Math.min(width, 0.6 + f.height));
+}
+
+/** Chequered finish line across the track at `s`. */
+function chequer(out: Prim[], path: RoutePath, s: number, half: number, size: number): void {
+  const cells = Math.max(2, Math.round((2 * half) / size));
+  const w = (2 * half) / cells;
+  for (let row = 0; row < 2; row++) {
+    for (let i = 0; i < cells; i++) {
+      const a = -half + i * w;
+      const s0 = s + (row - 1) * size;
+      const s1 = s0 + size;
+      out.push({ t: 'line', layer: 'START_ZIEL', width: 0.18, closed: true, pts: [path.offset(s0, a), path.offset(s0, a + w), path.offset(s1, a + w), path.offset(s1, a)] });
+      if ((i + row) % 2 === 0) out.push({ t: 'fill', layer: 'START_ZIEL', color: '#111111', pts: [path.offset(s0, a), path.offset(s0, a + w), path.offset(s1, a + w), path.offset(s1, a)] });
+    }
+  }
+}
+
+/**
+ * Draws a feature in the look of its type and returns how far it reaches beyond the track edge (m).
+ * Jumps: outlines widening with the height (side slopes) with a line across at every edge, heavy at
+ * lips and knuckles. Berms: half-moons on the outer edge of the curve.
+ */
+function drawFeature(out: Prim[], path: RoutePath, half: number, f: BlueprintFeature, flank: number, mm: (v: number) => number): number {
+  const start = Math.max(0, Math.min(f.start, path.length));
+  const end = Math.max(start, Math.min(f.end, path.length));
+  const length = end - start;
+  if (length < 0.05) return 0;
+  const at = (t: number) => start + t * length;
+  if (f.kind === 'berm') {
+    // Outer side: opposite the direction the curve turns to.
+    const a = path.dir(start, 1);
+    const b = path.dir(end, 1);
+    const turn = a.x * b.y - a.y * b.x;
+    const side = turn > 0 ? -1 : 1;
+    const bulge = bermBulge(f, 2 * half);
+    const steps = Math.max(12, Math.round(length / 0.5));
+    const edge: PlanPoint[] = [];
+    const moon: PlanPoint[] = [];
+    const inner: PlanPoint[] = [];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const s = at(t);
+      const bump = Math.sin(Math.PI * t);
+      edge.push(path.offset(s, side * half));
+      moon.push(path.offset(s, side * (half + bulge * bump)));
+      inner.push(path.offset(s, side * (half + bulge * 0.55 * bump)));
+    }
+    out.push({ t: 'line', layer: 'BOESCHUNG', pts: [...moon, ...edge.reverse()], closed: true, width: 0.35 });
+    out.push({ t: 'line', layer: 'BOESCHUNG', pts: inner });
+    return bulge;
+  }
+  let reach = 0;
+  for (const chain of featureTemplate(f.kind, length, f.count)) {
+    const left: PlanPoint[] = [];
+    const right: PlanPoint[] = [];
+    for (const edge of chain) {
+      const w = half + edge.e * f.height * flank;
+      reach = Math.max(reach, w - half);
+      const s = at(edge.t);
+      const l = path.offset(s, w);
+      const r = path.offset(s, -w);
+      left.push(l);
+      right.push(r);
+      if (edge.line !== false) out.push({ t: 'line', layer: 'FEATURES', pts: [l, r], width: edge.heavy ? 0.6 : undefined });
+    }
+    out.push({ t: 'line', layer: 'FEATURES', pts: [...left, ...right.reverse()], closed: true });
+  }
+  if (f.kind === 'drop') {
+    // Arrows down the drop.
+    for (const off of [-half / 2, 0, half / 2]) {
+      const s = at(0.8);
+      const p = path.offset(s, off);
+      arrow(out, p, path.dir(s), Math.min(mm(4), length * 0.3), mm(0.9));
+    }
+  }
+  return reach;
 }
 
 /** Arrow along `dir` with its tip `length` ahead of `at`. */

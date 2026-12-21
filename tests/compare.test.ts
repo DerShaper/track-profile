@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { addHeightMorph, applyBlend, removeHeightMorph } from '../src/compare';
+import { addHeightMorph, applyBlend, blendHeights, removeHeightMorph } from '../src/compare';
 
 /** Flat 10 × 10 m plane at height 0, rotated so that its local Z axis points up (like a Z-up export). */
 function plane(): { root: THREE.Group; mesh: THREE.Mesh } {
@@ -26,6 +26,15 @@ function worldHeights(mesh: THREE.Mesh, influence: number): number[] {
 }
 
 describe('comparison morph', () => {
+  it('blends route heights like the morphed surface', () => {
+    expect(blendHeights(2, 4, 0)).toBe(2);
+    expect(blendHeights(2, 4, 0.25)).toBe(2.5);
+    expect(blendHeights(2, 4, 1)).toBe(4);
+    expect(blendHeights(2, null, 0.5)).toBe(2);
+    expect(blendHeights(null, 4, 0.5)).toBe(4);
+    expect(blendHeights(null, 4, 0)).toBeNull();
+  });
+
   it('moves every vertex vertically onto the other surface, linearly with the blend', async () => {
     const { root, mesh } = plane();
     // Edited surface: a 1 m fill for x > 0, a 0.5 m cut elsewhere, nothing beyond z > 8.

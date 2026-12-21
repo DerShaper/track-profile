@@ -12,6 +12,8 @@ export interface ChartState {
   color: string;
   /** Draw a 1.80 m rider with an enduro bike at the start, for scale. */
   showRider?: boolean;
+  /** Extra filter for dimensions that are not hidden, e.g. dimensions of another comparison state. */
+  showDimension?: (dimension: Dimension) => boolean;
 }
 
 /** Visible region in profile space: distance (m) and absolute height (m). */
@@ -150,7 +152,7 @@ export class ProfileChart {
   setState(state: ChartState): void {
     this.state = state;
     const selected = this.selectedDimension();
-    if (this.selectedId && (!selected || selected.hidden)) this.select(null);
+    if (this.selectedId && (!selected || !this.isShown(selected))) this.select(null);
     this.draw();
   }
 
@@ -261,8 +263,12 @@ export class ProfileChart {
     return { cx: l.xMin + l.width / (2 * l.scale), cy: l.yMin + l.height / (2 * l.scale), scale: l.scale };
   }
 
+  private isShown(dimension: Dimension): boolean {
+    return !dimension.hidden && (this.state.showDimension?.(dimension) ?? true);
+  }
+
   private visibleDimensions(): Dimension[] {
-    return this.state.dimensions.filter((d) => !d.hidden);
+    return this.state.dimensions.filter((d) => this.isShown(d));
   }
 
   private indexAt(x: number): number | null {

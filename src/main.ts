@@ -14,7 +14,7 @@ import {
   type Dimension, type DimensionKind, type Point2, type Sample,
 } from './profile';
 import { disposeScan, loadScan, type Scan } from './scan';
-import { addHeightMorph, applyBlend, removeHeightMorph } from './compare';
+import { addHeightMorph, applyBlend, blendHeights, removeHeightMorph } from './compare';
 import { canPickFiles, pickScanFiles, readRemembered, rememberedScan, rememberScan } from './scanStore';
 import { AreaTool, parseAreas, parseFactors, type Area, type AreaProject } from './areas';
 import type { EarthFactors } from './volume';
@@ -55,7 +55,7 @@ app.innerHTML = `
             <label class="file-button wide"><input id="compare-file" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2">⇄ Bearbeitete Version vergleichen…</label>
             <div id="compare-controls" class="compare-controls" hidden>
               <div class="compare-name" id="compare-name"></div>
-              <input id="compare-slider" type="range" min="0" max="1000" value="0" step="1" aria-label="Überblenden zwischen Original und Bearbeitung">
+              <input id="compare-slider" type="range" min="0" max="1000" value="0" step="1" list="compare-ticks" aria-label="Überblenden zwischen Original und Bearbeitung"><datalist id="compare-ticks"></datalist>
               <div class="compare-labels"><span>Original</span><strong id="compare-value">0 %</strong><span>Bearbeitung</span></div>
               <button id="compare-remove" class="wide">Vergleich entfernen</button>
             </div>
@@ -315,10 +315,40 @@ interface Route {
   width: number;
 }
 interface RouteData { rev: number; spacing: number; maxSamples: number; samples: Sample[]; limited: boolean; effectiveSpacing: number; heights: (number | null)[] }
+/** Route sampled on the original scan, plus the comparison scan's heights at the same places. */
+interface RawRouteData extends RouteData {
+  comparison: Scan | null;
+  edited: (number | null)[] | null;
+  editedHeights: (number | null)[] | null;
+  /** Route data at other blends, derived from the two height sets without new raycasts. */
+  blended: Map<number, RouteData>;
+}
 interface RouteGraphics { key: string; group: THREE.Group; line: LineSegments2 | null; band: THREE.Mesh | null; markers: THREE.Sprite[]; material: THREE.SpriteMaterial }
 type Snapshot = { routes: Omit<Route, 'rev'>[]; activeId: string | null; areas: Area[] };
 
 let scan: Scan | null = null;
+/** An edited version of the loaded scan, morphed and faded in with the slider. */
+let comparison: Scan | null = null;
+/** Increased whenever a comparison starts or ends, so a slow preparation can notice it is outdated. */
+let comparisonToken = 0;
+/** Slider position between the original (0) and the edited version (1). */
+let blendValue = 0;
+/** Current blend of the terrain: 0 without a comparison. */
+const currentBlend = () => (comparison ? blendValue : 0);
+/** Dimensions are shown only at the blend they were drawn at (within half a percent). */
+const BLEND_TOLERANCE = 0.005;
+const dimensionBlend = (d: Dimension) => d.blend ?? 0;
+const dimensionShown = (d: Dimension) => Math.abs(dimensionBlend(d) - currentBlend()) < BLEND_TOLERANCE;
+
+/**
+ * Height of the terrain as shown in the 3D view. With a comparison, both scans are morphed onto the
+ * linear blend of their heights; where only one scan exists, that scan's height is used.
+ */
+function surfaceHeight(x: number, z: number, t = currentBlend()): number | null {
+  if (!scan) return null;
+  const original = scan.heightAt(x, z);
+  return comparison && t > 0 ? blendHeights(original, comparison.heightAt(x, z), t) : original;
+}
 let routes: Route[] = [];
 let activeId: string | null = null;
 let zero = 0;
@@ -350,7 +380,7 @@ function isoDate(ms: number): string {
 }
 let revCounter = 0;
 let routeCounter = 0;
-const dataCache = new Map<string, RouteData>();
+const dataCache = new Map<string, RawRouteData>();
 const graphics = new Map<string, RouteGraphics>();
 const PREVIEW_SAMPLES = 2500;
 const FULL_SAMPLES = 20000;
@@ -381,17 +411,38 @@ function createRoute(name?: string): Route {
   return route;
 }
 
-function routeData(route: Route, preview = false): RouteData {
+/** The route's samples on the terrain at the given blend (default: the slider's current blend). */
+function routeData(route: Route, preview = false, blend = currentBlend()): RouteData {
   if (!scan) throw new Error('No scan loaded.');
   const maxSamples = preview ? PREVIEW_SAMPLES : FULL_SAMPLES;
-  const cached = dataCache.get(route.id);
-  if (cached && cached.rev === route.rev && cached.spacing === spacing && cached.maxSamples >= maxSamples) return cached;
-  const result = sampleRoute(route.points, spacing, scan.heightAt, maxSamples);
-  const data: RouteData = {
-    rev: route.rev, spacing, maxSamples, samples: result.samples, limited: result.limited && !preview,
-    effectiveSpacing: result.spacing, heights: route.points.map((p) => scan!.heightAt(p.x, p.z)),
-  };
-  dataCache.set(route.id, data);
+  let raw = dataCache.get(route.id);
+  if (!raw || raw.rev !== route.rev || raw.spacing !== spacing || raw.maxSamples < maxSamples || raw.comparison !== comparison) {
+    const result = sampleRoute(route.points, spacing, scan.heightAt, maxSamples);
+    const other = comparison;
+    raw = {
+      rev: route.rev, spacing, maxSamples, samples: result.samples, limited: result.limited && !preview,
+      effectiveSpacing: result.spacing, heights: route.points.map((p) => scan!.heightAt(p.x, p.z)),
+      comparison: other,
+      edited: other ? result.samples.map((s) => other.heightAt(s.x, s.z)) : null,
+      editedHeights: other ? route.points.map((p) => other.heightAt(p.x, p.z)) : null,
+      blended: new Map(),
+    };
+    dataCache.set(route.id, raw);
+  }
+  if (!raw.edited || !raw.editedHeights || blend <= 0) return raw;
+  let data = raw.blended.get(blend);
+  if (!data) {
+    const edited = raw.edited;
+    const editedHeights = raw.editedHeights;
+    data = {
+      ...raw,
+      samples: raw.samples.map((s, i) => ({ ...s, height: blendHeights(s.height, edited[i], blend) })),
+      heights: raw.heights.map((h, i) => blendHeights(h, editedHeights[i], blend)),
+    };
+    // Dragging the slider visits many blends; keep only a few besides the dimensions' ones.
+    if (raw.blended.size > 24) raw.blended.clear();
+    raw.blended.set(blend, data);
+  }
   return data;
 }
 
@@ -501,8 +552,8 @@ function buildBand(route: Route, samples: Sample[], lift: number, stencilRef: nu
     const nx = -dz * half, nz = dx * half;
     const ok = p.height !== null;
     const centre = p.height ?? 0;
-    const lh = scan.heightAt(p.x + nx, p.z + nz) ?? centre;
-    const rh = scan.heightAt(p.x - nx, p.z - nz) ?? centre;
+    const lh = surfaceHeight(p.x + nx, p.z + nz) ?? centre;
+    const rh = surfaceHeight(p.x - nx, p.z - nz) ?? centre;
     positions.push(p.x + nx, lh + lift, p.z + nz, p.x - nx, rh + lift, p.z - nz);
     if (i > 0 && ok && prevOk) {
       const v = i * 2;
@@ -530,7 +581,7 @@ function refreshGraphics(): void {
   for (const [id, gfx] of graphics) if (!ids.has(id)) { disposeGraphics(gfx); graphics.delete(id); dataCache.delete(id); }
   for (const route of routes) {
     const active = route.id === activeId;
-    const key = `${route.rev}|${route.color}|${route.visible}|${active}|${spacing}|${active && !!drag?.moved}|${pointsVisible()}|${route.width}`;
+    const key = `${route.rev}|${route.color}|${route.visible}|${active}|${spacing}|${active && !!drag?.moved}|${pointsVisible()}|${route.width}|${currentBlend()}`;
     const existing = graphics.get(route.id);
     if (existing?.key === key) continue;
     if (existing) disposeGraphics(existing);
@@ -689,9 +740,9 @@ function renderLayers(): void {
   const dimRows = dims.map((d) => {
     const kinds = d.kind === 'height' ? ['height'] : DIMENSION_KINDS.filter((k) => k !== 'height');
     return `
-    <div class="layer-row dim ${d.id === selectedDim ? 'selected' : ''} ${d.hidden ? 'off' : ''}" data-dim="${d.id}" title="Klicken, um im Profil auszuwählen und zu bearbeiten">
+    <div class="layer-row dim ${d.id === selectedDim ? 'selected' : ''} ${d.hidden || !dimensionShown(d) ? 'off' : ''}" data-dim="${d.id}" title="${dimensionShown(d) ? 'Klicken, um im Profil auszuwählen und zu bearbeiten' : `Eingetragen bei ${blendLabel(dimensionBlend(d))}, nur dort sichtbar. Klicken stellt den Regler darauf.`}">
       <button class="icon-button" data-layer="dim-visible" title="${d.hidden ? 'Einblenden' : 'Ausblenden'}">${d.hidden ? ICON_EYE_OFF : ICON_EYE}</button>
-      <span class="dim-icon">${DIM_ICONS[d.kind]}</span><span class="layer-name">${dimensionText(d, zero)}</span>
+      <span class="dim-icon">${DIM_ICONS[d.kind]}</span><span class="layer-name">${dimensionText(d, zero)}${comparison || dimensionBlend(d) > 0 ? `<span class="dim-blend">${blendLabel(dimensionBlend(d))}</span>` : ''}</span>
       <select data-layer="dim-kind" ${kinds.length === 1 ? 'disabled' : ''}>${kinds.map((k) => `<option value="${k}" ${k === d.kind ? 'selected' : ''}>${KIND_LABELS[k as keyof typeof KIND_LABELS]}</option>`).join('')}</select>
       <button class="icon-button" data-layer="dim-delete" title="Löschen">${ICON_TRASH}</button>
     </div>`;
@@ -765,6 +816,10 @@ layersBody.addEventListener('click', (event) => {
       setDimensions((dims) => dims.filter((d) => d.id !== dimId));
     } else if (dimId && !action) {
       const dim = activeRoute()?.dimensions.find((d) => d.id === dimId);
+      if (dim && !dimensionShown(dim)) {
+        if (!comparison) { setStatus(`Diese Bemaßung wurde bei ${blendLabel(dimensionBlend(dim))} zwischen Original und Bearbeitung eingetragen. Lade die bearbeitete Version, um sie zu sehen.`, 'warn'); return; }
+        setBlend(dimensionBlend(dim));
+      }
       if (dim?.hidden) setDimensions((dims) => dims.map((d) => d.id === dimId ? { ...d, hidden: false } : d));
       lastFocus = 'chart';
       chart.selectDimension(dimId);
@@ -864,10 +919,15 @@ function updateHelp(): void {
 
 /** Keep dimensions on the same places of the terrain when the route's samples change. */
 function syncDimensions(route: Route, samples: Sample[], preview: boolean): void {
-  const key = `${route.rev}|${spacing}|${preview}`;
+  const key = `${route.rev}|${spacing}|${preview}|${comparisonToken}|${!!comparison}`;
   if (route.anchorKey === key || samples.length < 2) return;
   route.anchorKey = key;
-  route.dimensions = route.dimensions.map((d) => d.anchors ? reanchorDimension(samples, d) : anchorDimension(samples, d));
+  // Each dimension follows the terrain as it was at its own blend, so its values do not change with the slider.
+  route.dimensions = route.dimensions.map((d) => {
+    const own = routeData(route, preview, dimensionBlend(d)).samples;
+    if (own.length < 2) return d;
+    return d.anchors ? reanchorDimension(own, d) : anchorDimension(own, d);
+  });
 }
 
 function updateUI(): void {
@@ -917,9 +977,10 @@ function updateUI(): void {
     if (meta && !(r.id === activeId && drag?.moved)) meta.textContent = routeMeta(r);
   }
   chart.setTool(selectionMode !== 'none' ? 'pick' : dimensionTool ? 'dimension' : 'pan');
-  chart.setState({ samples, zero, selected, dimensions: route?.dimensions ?? [], color: route?.color ?? '#166a82', showRider });
+  chart.setState({ samples, zero, selected, dimensions: route?.dimensions ?? [], color: route?.color ?? '#166a82', showRider, showDimension: dimensionShown });
   dimKind.value = chart.dimensionKind;
   renderLayers();
+  updateBlendTicks();
   updateHelp();
   areaTool.syncZero();
 }
@@ -1016,7 +1077,24 @@ function pickGround(clientX: number, clientY: number): Point2 | null {
   if (!scan) return null;
   setRay(clientX, clientY);
   const hit = raycaster.intersectObject(scan.root, true)[0];
-  return hit ? { x: hit.point.x, z: hit.point.z } : null;
+  if (!hit) return null;
+  if (!comparison || currentBlend() <= 0) return { x: hit.point.x, z: hit.point.z };
+  // The visible surface is morphed; follow the view ray from the original hit to where it meets the blended terrain.
+  const ray = raycaster.ray;
+  let point = hit.point.clone();
+  if (Math.abs(ray.direction.y) > 0.05) {
+    for (let i = 0; i < 8; i++) {
+      const height = surfaceHeight(point.x, point.z);
+      if (height === null) break;
+      const s = (height - ray.origin.y) / ray.direction.y;
+      if (s <= 0) break;
+      const next = ray.at(s, new THREE.Vector3());
+      const moved = next.distanceTo(point);
+      point = next;
+      if (moved < 1e-3) break;
+    }
+  }
+  return { x: point.x, z: point.z };
 }
 function toScreen(x: number, y: number, z: number): { x: number; y: number; behind: boolean } {
   const rect = renderer.domElement.getBoundingClientRect();
@@ -1286,7 +1364,9 @@ chart.onDimensionsChange = (dimensions) => {
     // Re-anchor only the dimensions that were drawn or edited.
     const samples = routeData(route, !!drag?.moved).samples;
     const previous = new Set(route.dimensions);
-    route.dimensions = dimensions.map((d) => previous.has(d) && d.anchors ? d : anchorDimension(samples, d));
+    // New dimensions belong to the terrain state they are drawn on.
+    route.dimensions = dimensions.map((d) => previous.has(d) && d.anchors ? d
+      : anchorDimension(samples, { ...d, blend: d.blend ?? (currentBlend() || undefined) }));
   }
   updateUI();
 };
@@ -1489,6 +1569,7 @@ function projectFrom(value: unknown): Project {
         id: `dim-${index}-${Math.random().toString(36).slice(2, 7)}`, kind: d.kind as DimensionKind,
         a, b: d.kind === 'height' ? a : profilePoint(d.b), at: profilePoint(d.at), hidden: d.hidden === true,
         anchors: dimensionAnchors(d.anchors),
+        blend: isNumber(d.blend) && d.blend > 0 ? Math.min(1, d.blend) : undefined,
       };
     });
     const labelAt = isNumber(r.labelAt) ? Math.min(1, Math.max(0, r.labelAt)) : undefined;
@@ -1639,26 +1720,39 @@ async function openScan(files: File[], handles?: FileSystemFileHandle[], quiet =
 
 // ---------------------------------------------------------------- before/after comparison
 
-/** An edited version of the loaded scan, morphed and faded in with the slider. */
-let comparison: Scan | null = null;
-/** Increased whenever a comparison starts or ends, so a slow preparation can notice it is outdated. */
-let comparisonToken = 0;
 const compareFile = element<HTMLInputElement>('compare-file');
 const compareSlider = element<HTMLInputElement>('compare-slider');
 
-function comparisonBlend(): number { return Number(compareSlider.value) / 1000; }
+function blendLabel(blend: number): string {
+  return blend <= 0 ? 'Original' : blend >= 1 ? 'Bearbeitung' : `${num(blend * 100, 0)} %`;
+}
 
-function showComparisonBlend(): void {
+/** Move the slider and everything that depends on it: both scans, routes, profile and dimensions shown. */
+function setBlend(blend: number): void {
+  blendValue = Math.min(1, Math.max(0, blend));
+  compareSlider.value = String(Math.round(blendValue * 1000));
   if (!scan || !comparison) return;
-  applyBlend(scan.root, comparison.root, comparisonBlend());
-  element<HTMLElement>('compare-value').textContent = `${Math.round(comparisonBlend() * 100)} %`;
+  applyBlend(scan.root, comparison.root, blendValue);
+  element<HTMLElement>('compare-value').textContent = `${num(blendValue * 100, 0)} %`;
+  refreshGraphics();
+  updateUI();
+}
+
+/** Tick marks on the slider where the active route has dimensions. */
+function updateBlendTicks(): void {
+  const blends = new Set((activeRoute()?.dimensions ?? []).filter((d) => !d.hidden).map((d) => Math.round(dimensionBlend(d) * 1000)));
+  const list = element<HTMLDataListElement>('compare-ticks');
+  const html = [...blends].sort((a, b) => a - b).map((v) => `<option value="${v}"></option>`).join('');
+  if (list.innerHTML !== html) list.innerHTML = html;
 }
 
 function clearComparison(): void {
   comparisonToken++;
+  const had = !!comparison;
   if (comparison) { scene.remove(comparison.root); disposeScan(comparison); comparison = null; }
   if (scan) removeHeightMorph(scan.root);
   element<HTMLElement>('compare-controls').hidden = true;
+  if (had && scan) refreshAll(false);
 }
 
 /** Load the edited version and prepare both scans so the slider can move between them. */
@@ -1687,11 +1781,11 @@ async function openComparison(files: File[]): Promise<void> {
     scene.add(comparison.root);
     element<HTMLElement>('compare-name').textContent = comparison.filename;
     element<HTMLElement>('compare-controls').hidden = false;
-    showComparisonBlend();
+    setBlend(blendValue);
     const coverage = there.vertices ? there.covered / there.vertices : 0;
     const raise = Math.max(there.maxRaise, back.maxLower);
     const lower = Math.max(there.maxLower, back.maxRaise);
-    const summary = `Vergleich mit ${comparison.filename}: bis zu ${num(raise)} m aufgetragen und ${num(lower)} m abgetragen. Mit dem Regler zwischen Original und Bearbeitung wechseln. Routen und Profil beziehen sich weiter auf das Original.`;
+    const summary = `Vergleich mit ${comparison.filename}: bis zu ${num(raise)} m aufgetragen und ${num(lower)} m abgetragen. Mit dem Regler zwischen Original und Bearbeitung wechseln; Routen und Höhenprofil folgen dem Zwischenstand.`;
     if (coverage < 0.5) setStatus(`${summary} Achtung: nur ${Math.round(coverage * 100)} % des Originals liegen unter oder über der Bearbeitung. Prüfe, ob beide Scans dieselbe Lage haben.`, 'warn');
     else setStatus(summary);
   } catch (error) {
@@ -1705,9 +1799,15 @@ compareFile.addEventListener('change', async () => {
   if (!compareFile.files?.length) return;
   try { await openComparison(Array.from(compareFile.files)); } finally { compareFile.value = ''; }
 });
-compareSlider.addEventListener('input', showComparisonBlend);
+compareSlider.addEventListener('input', () => {
+  // Snap to the blends of the route's dimensions, so they are easy to find again.
+  let value = Number(compareSlider.value) / 1000;
+  for (const d of activeRoute()?.dimensions ?? []) if (!d.hidden && Math.abs(dimensionBlend(d) - value) < 0.012) value = dimensionBlend(d);
+  setBlend(value);
+});
 on('compare-remove', () => {
   clearComparison();
+  blendValue = 0;
   compareSlider.value = '0';
   if (scan) setStatus(`Vergleich entfernt. ${scan.filename} bleibt geöffnet.`);
 });

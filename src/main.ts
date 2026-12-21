@@ -7,6 +7,8 @@ import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
 import { dimensionText, formatMetres, KIND_LABELS, num, ProfileChart } from './chart';
 import { ExportDialog, INSET_ASPECTS, type CameraChoice, type ExportRoutes, type InsetShape } from './export';
 import { TopViewDialog, type TopViewSetting } from './topview';
+import { BlueprintDialog, type PlanBounds } from './blueprintDialog';
+import { contours, detectBerms, detectFeatures, RoutePath, smoothGrid, withoutBerms, type Berm, type BlueprintRoute, type HeightGrid, type PlanPoint, type ProfileFeature } from './blueprint';
 import { iconSvg } from './logo';
 import {
   anchorDimension, controlPointDistances, DIMENSION_KINDS, insertionIndex, measure, reanchorDimension, sampleRoute,
@@ -44,6 +46,7 @@ app.innerHTML = `
         <label class="file-button"><input id="project-file" type="file" accept=".trackprofile,.zip,.json,application/json">Projekt öffnen</label>
         <button id="cancel-project" disabled>Öffnen abbrechen</button>
         <button id="save-project" disabled>Projekt speichern</button>
+        <button id="blueprint" disabled title="Strecke als maßstäblichen Plan von oben exportieren (SVG, PDF, DXF)">Streckenplan…</button>
         <button id="export" class="primary" disabled>Exportieren…</button>
       </div>
     </header>
@@ -967,6 +970,7 @@ function updateUI(): void {
   element<HTMLButtonElement>('dim-delete').disabled = !chart.selectedDimension();
   element<HTMLButtonElement>('save-project').disabled = !scan;
   element<HTMLButtonElement>('export').disabled = !valid.length;
+  element<HTMLButtonElement>('blueprint').disabled = !valid.length;
   dimKind.value = chart.dimensionKind;
   element<HTMLDivElement>('chart-empty').style.display = samples.length ? 'none' : 'grid';
   const chip = element<HTMLElement>('profile-route');
@@ -1462,7 +1466,7 @@ on('fit', () => chart.resetView());
 window.addEventListener('keydown', (event) => {
   const target = event.target as HTMLElement;
   if (!dimMenu.hidden && event.key === 'Escape') { closeDimMenu(); return; }
-  if (exportDialog.isOpen || topViewDialog.isOpen || target.matches('input, select, textarea')) return;
+  if (exportDialog.isOpen || topViewDialog.isOpen || blueprintDialog.isOpen || target.matches('input, select, textarea')) return;
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') { event.preventDefault(); undo(); return; }
   if ((areaTool.drawing || lastFocus === '3d') && areaTool.key(event)) { event.preventDefault(); return; }
   if (event.key === 'Delete' || event.key === 'Backspace') {
@@ -2271,6 +2275,131 @@ const exportDialog = new ExportDialog({
   },
 });
 on('export', () => exportDialog.open());
+
+// ---------------------------------------------------------------- track map (blueprint)
+
+/** Recognised features and berms per route, kept while the route, terrain and settings stay the same. */
+const blueprintCache = new Map<string, { key: string; features: ProfileFeature[]; berms: Berm[] }>();
+
+/** Terrain height at a plan point (x = model x, y = -model z), as shown with the comparison slider. */
+const planHeight = (p: PlanPoint) => surfaceHeight(p.x, -p.y);
+
+function blueprintRoute(route: Route, defaultWidth: number, minHeight: number): BlueprintRoute | null {
+  const data = routeData(route);
+  if (data.samples.length < 2) return null;
+  const width = route.width > 0 ? route.width : defaultWidth;
+  const points = data.samples.map((s) => ({ x: s.x, y: -s.z, distance: s.distance }));
+  const key = `${route.rev}|${spacing}|${comparisonToken}|${currentBlend()}|${width}|${minHeight}`;
+  let cached = blueprintCache.get(route.id);
+  if (!cached || cached.key !== key) {
+    const berms = detectBerms(new RoutePath(points), width, planHeight);
+    const features = withoutBerms(detectFeatures(data.samples, { minHeight }), berms);
+    cached = { key, features, berms };
+    blueprintCache.set(route.id, cached);
+  }
+  return { id: route.id, name: route.name, width, points, features: cached.features.map((f) => ({ ...f, no: 0, name: '' })), berms: cached.berms };
+}
+
+/** Heights on a regular grid over a plan rectangle, for contour lines (at most about 90,000 rays). */
+function heightGrid(bounds: PlanBounds): HeightGrid {
+  const w = bounds.maxX - bounds.minX;
+  const d = bounds.maxY - bounds.minY;
+  const cell = Math.max(0.25, Math.sqrt((w * d) / 90000));
+  const nx = Math.max(2, Math.ceil(w / cell) + 1);
+  const nz = Math.max(2, Math.ceil(d / cell) + 1);
+  const x0 = bounds.minX;
+  const z0 = -bounds.maxY;
+  const h = new Float32Array(nx * nz);
+  for (let j = 0; j < nz; j++) {
+    for (let i = 0; i < nx; i++) h[j * nx + i] = surfaceHeight(x0 + i * cell, z0 + j * cell) ?? NaN;
+  }
+  return { x0, z0, cell, nx, nz, h };
+}
+
+/** The scan straight from above (orthographic) over a plan rectangle, as a light grey JPEG. */
+function scanFromAbove(bounds: PlanBounds): { href: string; topLeft: PlanPoint; topRight: PlanPoint; bottomLeft: PlanPoint; opacity: number } | null {
+  if (!scan) return null;
+  const w = bounds.maxX - bounds.minX;
+  const d = bounds.maxY - bounds.minY;
+  if (!(w > 0 && d > 0)) return null;
+  const long = 2400;
+  const width = Math.max(16, Math.round(w >= d ? long : (long * w) / d));
+  const height = Math.max(16, Math.round(w >= d ? (long * d) / w : long));
+  const cx = (bounds.minX + bounds.maxX) / 2;
+  const cz = -(bounds.minY + bounds.maxY) / 2;
+  const top = scan.bounds.max.y + 10;
+  const depth = scan.bounds.max.y - scan.bounds.min.y + 20;
+  const cam = new THREE.OrthographicCamera(-w / 2, w / 2, d / 2, -d / 2, 0.01, depth + 10);
+  // Looking down with -z at the top of the image, like the plan.
+  cam.up.set(0, 0, -1);
+  cam.position.set(cx, top, cz);
+  cam.lookAt(cx, top - 1, cz);
+  cam.updateProjectionMatrix();
+  const size = renderer.getSize(new THREE.Vector2());
+  const ratio = renderer.getPixelRatio();
+  const saved = { routes: routesRoot.visible, areas: areasRoot.visible, hover: hoverMarker.visible, background: scene.background };
+  // White where there is no scan.
+  scene.background = new THREE.Color('#ffffff');
+  routesRoot.visible = false;
+  areasRoot.visible = false;
+  hoverMarker.visible = false;
+  const out = document.createElement('canvas');
+  out.width = width;
+  out.height = height;
+  try {
+    renderer.setPixelRatio(1);
+    renderer.setSize(width, height, false);
+    renderer.render(scene, cam);
+    out.getContext('2d')!.drawImage(renderer.domElement, 0, 0);
+  } finally {
+    renderer.setPixelRatio(ratio);
+    renderer.setSize(size.x, size.y, false);
+    routesRoot.visible = saved.routes;
+    areasRoot.visible = saved.areas;
+    hoverMarker.visible = saved.hover;
+    scene.background = saved.background;
+    renderer.render(scene, camera);
+  }
+  // Grey and light, so the drawing stays readable on top of it.
+  const ctx = out.getContext('2d')!;
+  const image = ctx.getImageData(0, 0, width, height);
+  const px = image.data;
+  for (let i = 0; i < px.length; i += 4) {
+    const grey = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+    const light = 255 - (255 - grey) * 0.45;
+    px[i] = px[i + 1] = px[i + 2] = light;
+  }
+  ctx.putImageData(image, 0, 0);
+  return {
+    href: out.toDataURL('image/jpeg', 0.85),
+    topLeft: { x: bounds.minX, y: bounds.maxY },
+    topRight: { x: bounds.maxX, y: bounds.maxY },
+    bottomLeft: { x: bounds.minX, y: bounds.minY },
+    opacity: 1,
+  };
+}
+
+const blueprintDialog = new BlueprintDialog({
+  input: ({ defaultWidth, minHeight, allRoutes, areas }) => ({
+    routes: routes.filter((r) => allRoutes || r.visible).map((r) => blueprintRoute(r, defaultWidth, minHeight)).filter((r): r is BlueprintRoute => !!r),
+    areas: areas ? areaTool.areas.map((a) => ({ name: a.name, points: a.points.map((p) => ({ x: p.x, y: -p.z })) })) : [],
+  }),
+  contours: (bounds, interval) => {
+    const grid = smoothGrid(heightGrid(bounds));
+    const step = Math.round(interval * 1000);
+    return contours(grid, interval, zero).map((c) => ({
+      level: c.level,
+      // Every fifth line (counted from the local zero) is a main contour.
+      index: Math.round((c.level - zero) * 1000 / step) % 5 === 0,
+      points: c.points.map((p) => ({ x: p.x, y: -p.z })),
+    }));
+  },
+  background: (bounds) => scanFromAbove(bounds),
+  site: () => ({ ...site }),
+  zero: () => zero,
+  fileName: () => site.name.trim() || scan?.filename.replace(/\.[^.]+$/, '') || 'Streckenplan',
+});
+on('blueprint', () => blueprintDialog.open());
 
 // ---------------------------------------------------------------- render loop
 

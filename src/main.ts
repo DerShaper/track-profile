@@ -415,6 +415,8 @@ const areaTool = new AreaTool({
   selectedMaterial,
 });
 
+/** Loops: metres along the spline (from the first point) where the profile begins, i.e. the finish line. */
+const loopStart = (route: Route) => (route.closed && route.points.length > 2 ? route.plan?.finishAt ?? 0 : 0);
 const activeRoute = (): Route | null => routes.find((r) => r.id === activeId) ?? null;
 const bump = (route: Route) => { route.rev = ++revCounter; };
 const newId = () => `route-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -434,7 +436,7 @@ function routeData(route: Route, preview = false, blend = currentBlend()): Route
   const maxSamples = preview ? PREVIEW_SAMPLES : FULL_SAMPLES;
   let raw = dataCache.get(route.id);
   if (!raw || raw.rev !== route.rev || raw.spacing !== spacing || raw.maxSamples < maxSamples || raw.comparison !== comparison) {
-    const result = sampleRoute(route.points, spacing, scan.heightAt, maxSamples, !!route.closed);
+    const result = sampleRoute(route.points, spacing, scan.heightAt, maxSamples, !!route.closed, loopStart(route));
     const other = comparison;
     raw = {
       rev: route.rev, spacing, maxSamples, samples: result.samples, limited: result.limited && !preview,
@@ -496,6 +498,9 @@ function disposeGraphics(gfx: RouteGraphics): void {
   routesRoot.remove(gfx.group);
   if (gfx.line) { gfx.line.geometry.dispose(); (gfx.line.material as LineMaterial).dispose(); }
   if (gfx.band) { gfx.band.geometry.dispose(); (gfx.band.material as THREE.Material).dispose(); }
+  gfx.group.traverse((object) => {
+    if (object.userData.finish && object instanceof THREE.Mesh) { object.geometry.dispose(); (object.material as THREE.Material).dispose(); }
+  });
   gfx.material.dispose();
 }
 
@@ -527,6 +532,8 @@ function buildGraphics(route: Route, active: boolean, key: string): RouteGraphic
     gfx.band = buildBand(route, s, lift, routes.indexOf(route) % 250 + 1);
     if (gfx.band) group.add(gfx.band);
   }
+  const finish = finishMesh(route, s, lift);
+  if (finish) group.add(finish);
   if (active && pointsVisible()) {
     route.points.forEach((point, index) => {
       const height = data.heights[index];
@@ -541,6 +548,57 @@ function buildGraphics(route: Route, active: boolean, key: string): RouteGraphic
   }
   routesRoot.add(group);
   return gfx;
+}
+
+/** Where the finish line is shown: a loop's profile begins there; open routes only once it is set. */
+function finishDistance(route: Route): number | null {
+  if (route.plan?.role === 'start') return null;
+  if (route.closed && route.points.length > 2) return 0;
+  return route.plan?.finishAt ?? null;
+}
+
+/** Chequered band across the track at the finish line, draped on the terrain. */
+function finishMesh(route: Route, samples: Sample[], lift: number): THREE.Mesh | null {
+  const at = finishDistance(route);
+  if (at === null || samples.length < 2) return null;
+  // Position and direction of travel at the finish line.
+  let i = samples.findIndex((s) => s.distance >= at);
+  if (i < 0) i = samples.length - 1;
+  const a = samples[Math.max(0, i - 3)];
+  const b = samples[Math.min(samples.length - 1, Math.max(i, 1) + 3)];
+  const len = Math.hypot(b.x - a.x, b.z - a.z);
+  if (len < 1e-6) return null;
+  const tx = (b.x - a.x) / len;
+  const tz = (b.z - a.z) / len;
+  const c = samples[i];
+  const width = route.width > 0 ? route.width : 3;
+  const cells = Math.max(4, Math.round(width / 0.4));
+  const cell = width / cells;
+  const positions: number[] = [];
+  const colors: number[] = [];
+  const point = (across: number, along: number) => {
+    const x = c.x + tz * across + tx * along;
+    const z = c.z - tx * across + tz * along;
+    const h = surfaceHeight(x, z) ?? c.height ?? 0;
+    return [x, h + lift * 1.5, z];
+  };
+  for (let row = 0; row < 2; row++) {
+    for (let k = 0; k < cells; k++) {
+      const u0 = -width / 2 + k * cell;
+      const v0 = (row - 1) * cell;
+      const p00 = point(u0, v0); const p10 = point(u0 + cell, v0); const p11 = point(u0 + cell, v0 + cell); const p01 = point(u0, v0 + cell);
+      positions.push(...p00, ...p10, ...p11, ...p00, ...p11, ...p01);
+      const shade = (k + row) % 2 ? 1 : 0.05;
+      for (let n = 0; n < 6; n++) colors.push(shade, shade, shade);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, depthTest: false, transparent: true }));
+  mesh.renderOrder = 7;
+  mesh.userData.finish = true;
+  return mesh;
 }
 
 const BAND_MAX_STEPS = 4000;
@@ -599,7 +657,7 @@ function refreshGraphics(): void {
   for (const [id, gfx] of graphics) if (!ids.has(id)) { disposeGraphics(gfx); graphics.delete(id); dataCache.delete(id); }
   for (const route of routes) {
     const active = route.id === activeId;
-    const key = `${route.rev}|${route.color}|${route.visible}|${active}|${spacing}|${active && !!drag?.moved}|${pointsVisible()}|${route.width}|${currentBlend()}`;
+    const key = `${route.rev}|${route.color}|${route.visible}|${active}|${spacing}|${active && !!drag?.moved}|${pointsVisible()}|${route.width}|${currentBlend()}|${route.plan?.finishAt}|${route.plan?.role}`;
     const existing = graphics.get(route.id);
     if (existing?.key === key) continue;
     if (existing) disposeGraphics(existing);
@@ -731,15 +789,56 @@ routeList.addEventListener('focusout', (event) => {
   if (route && target.dataset.action === 'name' && !route.name.trim()) { route.name = 'Unbenannte Route'; renderRouteList(); updateUI(); }
 });
 
+/** Shifts the stations of features set by hand (loops: wrapping round). */
+function shiftFeatures(route: Route, by: number, length: number): void {
+  if (!route.plan?.features?.length || !by) return;
+  const wrap = (d: number) => ((d % length) + length) % length;
+  route.plan = {
+    ...route.plan,
+    features: route.plan.features.map((f) => {
+      const start = wrap(f.start + by);
+      return { ...f, start, end: start + (f.end - f.start) };
+    }),
+  };
+}
+
+/**
+ * Sets the finish line at `distance` metres along the profile. On a loop the profile then begins at the
+ * finish line: the stations of features set by hand move along so they stay in place.
+ */
+function setFinish(route: Route, distance: number | undefined): void {
+  if (route.closed && route.points.length > 2) {
+    const length = curveLength(route.points, true);
+    if (distance === undefined || !length) return;
+    const old = loopStart(route);
+    const next = (((old + distance) % length) + length) % length;
+    shiftFeatures(route, -distance, length);
+    route.plan = { ...route.plan, finishAt: next };
+    route.selected = [];
+    bump(route);
+  } else {
+    route.plan = { ...route.plan, finishAt: distance };
+  }
+  refreshAll();
+  if (distance !== undefined) setStatus(`Ziellinie von „${route.name}“ gesetzt${route.closed ? '; das Profil des Rundkurses beginnt jetzt dort' : ` bei ${formatMetres(distance)}`}.`);
+}
+
 /** Rundkurs on or off: the spline joins the last point back to the first. */
 function setRouteClosed(route: Route, closed: boolean): void {
   if (!!route.closed === closed || (closed && route.points.length < 3)) return;
   remember();
+  // A loop's profile begins at the finish line; an open route's at its first point.
+  const finish = route.plan?.finishAt;
+  if (finish !== undefined) {
+    const length = curveLength(route.points, true);
+    if (closed) shiftFeatures(route, -finish, length);
+    else shiftFeatures(route, finish, length);
+  }
   route.closed = closed || undefined;
   route.selected = [];
   bump(route);
-  setStatus(closed ? `„${route.name}“ ist jetzt ein Rundkurs.` : `„${route.name}“ ist wieder eine offene Strecke.`);
   refreshAll();
+  setStatus(closed ? `„${route.name}“ ist jetzt ein Rundkurs.` : `„${route.name}“ ist wieder eine offene Strecke.`);
 }
 
 /**
@@ -772,8 +871,8 @@ function reverseRoute(route: Route): void {
   route.selected = [];
   selectedPoint = null;
   bump(route);
-  setStatus(`Fahrtrichtung von „${route.name}“ umgekehrt.`);
   refreshAll();
+  setStatus(`Fahrtrichtung von „${route.name}“ umgekehrt.`);
 }
 
 // ---------------------------------------------------------------- layers panel (3D viewport)
@@ -1236,11 +1335,13 @@ function lineInsertIndex(clientX: number, clientY: number): number | null {
   }
   if (!bestSample) return null;
   const total = samples[samples.length - 1].distance;
-  if (bestSample.distance < 1e-6 || bestSample.distance > total - 1e-6) return null;
+  if (!route.closed && (bestSample.distance < 1e-6 || bestSample.distance > total - 1e-6)) return null;
   const closed = !!route.closed && route.points.length > 2;
   const controlDistances = controlPointDistances(route.points, closed);
   const scale = total / ((closed ? curveLength(route.points, true) : controlDistances[controlDistances.length - 1]) || 1);
-  return insertionIndex(controlDistances.map((d) => d * scale), bestSample.distance, closed);
+  // On a loop the profile begins at the finish line; control point distances count from the first point.
+  const along = closed ? (bestSample.distance + loopStart(route)) % total : bestSample.distance;
+  return insertionIndex(controlDistances.map((d) => d * scale), along, closed);
 }
 
 let drag: { index: number; startX: number; startY: number; x: number; y: number; moved: boolean } | null = null;
@@ -1423,9 +1524,8 @@ chart.onSelect = (index) => {
     zeroInput.value = zero.toFixed(3);
     selectionMode = 'none';
   } else if (selectionMode === 'finish') {
-    route.plan = { ...route.plan, finishAt: samples[index].distance };
+    setFinish(route, samples[index].distance);
     selectionMode = 'none';
-    setStatus(`Ziellinie von „${route.name}“ bei ${formatMetres(samples[index].distance)} gesetzt (sichtbar im Streckenplan).`);
   } else if (selectionMode === 'measure') {
     if (route.selected.length === 2) route.selected = [];
     route.selected.push(index);
@@ -2395,7 +2495,8 @@ function blueprintRoute(route: Route, defaultWidth: number, minHeight: number): 
   ];
   return {
     id: route.id, name: route.name, width, points, closed: !!route.closed && route.points.length > 2,
-    role: route.plan?.role ?? 'track', finishAt: route.plan?.finishAt,
+    // A loop's profile (and so its stations) begins at the finish line.
+    role: route.plan?.role ?? 'track', finishAt: route.closed && route.points.length > 2 ? 0 : route.plan?.finishAt,
     edges: route.plan?.edges ? {
       left: route.plan.edges.left?.map((p) => ({ x: p.x, y: -p.z })),
       right: route.plan.edges.right?.map((p) => ({ x: p.x, y: -p.z })),
@@ -2518,6 +2619,7 @@ const blueprintDialog = new BlueprintDialog({
     if (!route) return;
     route.plan = change(structuredClone(route.plan ?? {}));
   },
+  setFinish: (routeId, distance) => { const route = routes.find((r) => r.id === routeId); if (route) setFinish(route, distance); },
   setClosed: (routeId, closed) => { const route = routes.find((r) => r.id === routeId); if (route) setRouteClosed(route, closed); },
   reverse: (routeId) => { const route = routes.find((r) => r.id === routeId); if (route) reverseRoute(route); },
   profileHeight: (routeId, start, end) => { const route = routes.find((r) => r.id === routeId); return route ? profileHeight(route, start, end) : 1; },

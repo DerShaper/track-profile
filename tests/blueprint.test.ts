@@ -241,3 +241,17 @@ describe('start straight with edges drawn by hand', () => {
     expect(plain.plan.some((p) => p.layer === 'MITTELLINIE' || p.layer === 'STATIONEN')).toBe(false);
   });
 });
+
+describe('loop profile from the finish line', () => {
+  it('begins the samples at the start offset and comes back to it', () => {
+    const square = [{ x: 0, z: 0 }, { x: 10, z: 0 }, { x: 10, z: 10 }, { x: 0, z: 10 }];
+    const plain = sampleRoute(square, 0.1, () => 0, 20000, true).samples;
+    const length = plain[plain.length - 1].distance;
+    const shifted = sampleRoute(square, 0.1, () => 0, 20000, true, 5).samples;
+    // 5 m along the spline from the first point: about the middle of the first side.
+    const at5 = plain.find((s) => s.distance >= 5)!;
+    expect(Math.hypot(shifted[0].x - at5.x, shifted[0].z - at5.z)).toBeLessThan(0.2);
+    expect(shifted[shifted.length - 1].x).toBeCloseTo(shifted[0].x, 3);
+    expect(shifted[shifted.length - 1].distance).toBeCloseTo(length, 1);
+  });
+});

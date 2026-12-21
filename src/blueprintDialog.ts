@@ -11,6 +11,8 @@ export interface BlueprintSource {
   /** Changes a route's track-map settings (saved with the project). */
   changePlan(routeId: string, change: (plan: RoutePlan) => RoutePlan): void;
   setClosed(routeId: string, closed: boolean): void;
+  /** Finish line in metres along the profile (undefined: default). On a loop the profile then begins there. */
+  setFinish(routeId: string, distance: number | undefined): void;
   reverse(routeId: string): void;
   /** Height of the terrain between two stations above the line joining them (for features set by hand). */
   profileHeight(routeId: string, start: number, end: number): number;
@@ -328,7 +330,7 @@ export class BlueprintDialog {
         <td>${esc(r.name)}</td>
         <td><select data-role><option value="track"${r.role === 'track' ? ' selected' : ''}>Strecke</option><option value="start"${r.role === 'start' ? ' selected' : ''}>Startgerade</option></select></td>
         <td><input type="checkbox" data-closed ${r.closed ? 'checked' : ''} ${r.role === 'start' ? 'disabled' : ''} title="Vom letzten Punkt zurück zum ersten"></td>
-        <td><input type="number" data-finish min="0" step="0.5" value="${r.finishAt !== undefined ? r.finishAt.toFixed(1) : ''}" placeholder="${r.closed ? 'Start' : 'Ende'}" ${r.role === 'start' ? 'disabled' : ''}></td>
+        <td><input type="number" data-finish min="0" step="0.5" value="${r.finishAt !== undefined && !r.closed ? r.finishAt.toFixed(1) : ''}" placeholder="${r.closed ? '0 = Profilstart' : 'Ende'}" title="${r.closed ? 'Beim Rundkurs beginnt das Profil an der Ziellinie. Eine Zahl verschiebt die Ziellinie um so viele Meter nach vorn.' : 'Meter entlang der Route'}" ${r.role === 'start' ? 'disabled' : ''}></td>
         <td>${formatNumber(r.points[r.points.length - 1]?.distance ?? 0, 1)} m</td>
         <td><button type="button" class="mini" data-reverse title="Fahrtrichtung umkehren">⇄ Richtung</button>${r.role === 'start' ? `
           <button type="button" class="mini${this.drawing?.routeId === r.id && this.drawing.side === 'left' ? ' active' : ''}" data-edge="left" title="Linken Rand (in Fahrtrichtung) in der Vorschau einzeichnen">✎ Linker Rand</button>
@@ -350,7 +352,7 @@ export class BlueprintDialog {
       row.querySelector<HTMLInputElement>('[data-finish]')!.addEventListener('change', (event) => {
         const text = (event.target as HTMLInputElement).value.trim().replace(',', '.');
         const value = Number(text);
-        this.source.changePlan(id, (plan) => ({ ...plan, finishAt: text === '' || !Number.isFinite(value) ? undefined : Math.max(0, value) }));
+        this.source.setFinish(id, text === '' || !Number.isFinite(value) ? undefined : Math.max(0, value));
         (event.target as HTMLInputElement).blur();
         this.render();
       });

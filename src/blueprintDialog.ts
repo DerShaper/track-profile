@@ -17,7 +17,7 @@ export interface BlueprintSource {
   /** Contour lines inside a plan rectangle (before rotation), every `interval` metres from the local zero. */
   contours(bounds: PlanBounds, interval: number): { level: number; index: boolean; points: PlanPoint[] }[];
   /** The scan seen straight from above for a plan rectangle (before rotation), as a light grey image. */
-  background(bounds: PlanBounds): SvgBackground | null;
+  background(bounds: PlanBounds, color: boolean): SvgBackground | null;
   site(): SiteInfo;
   zero(): number;
   fileName(): string;
@@ -25,7 +25,7 @@ export interface BlueprintSource {
 
 export interface PlanBounds { minX: number; minY: number; maxX: number; maxY: number }
 
-type Background = 'none' | 'scan' | 'contours' | 'both';
+type Background = 'none' | 'scan' | 'color' | 'contours' | 'both';
 
 interface Settings extends BlueprintOptions {
   defaultWidth: number;
@@ -34,6 +34,7 @@ interface Settings extends BlueprintOptions {
   areas: boolean;
   background: Background;
   interval: number;
+  opacity: number;
   zoom: number;
 }
 
@@ -51,6 +52,9 @@ export class BlueprintDialog {
   private routeTable: HTMLDivElement;
   private info: HTMLSpanElement;
   private routes: BlueprintSourceRoute[] = [];
+  /** Edge of a start straight being drawn in the preview. */
+  private drawing: { routeId: string; side: 'left' | 'right' } | null = null;
+  private lastBp: ReturnType<typeof buildBlueprint> | null = null;
   private frame = 0;
   private titleTouched = false;
   private last: { svg: string; dxf: () => Uint8Array; paper: Paper; landscape: boolean } | null = null;
@@ -68,6 +72,7 @@ export class BlueprintDialog {
         <div class="modal-head"><h2 id="blueprint-heading">Streckenplan (Draufsicht)</h2><button class="icon-button" data-close title="Schließen">✕</button></div>
         <div class="modal-body">
           <div class="preview-wrap">
+            <div class="edge-hint" data-edgehint hidden><span data-edgetext></span><button type="button" data-edgeundo>Letzten Punkt entfernen</button><button type="button" class="primary" data-edgedone>Fertig</button></div>
             <div class="preview blueprint-preview" data-preview></div>
             <span class="preview-size" data-info></span>
             <div class="blueprint-features">
@@ -98,7 +103,9 @@ export class BlueprintDialog {
               <legend>Strecke</legend>
               <label class="opt"><span>Trailbreite ohne eigene Breite (m)</span><input name="defaultWidth" type="number" value="2" min="0.3" max="30" step="0.1"></label>
               <label class="opt"><span>Routen</span><select name="allRoutes"><option value="0">Sichtbare Routen</option><option value="1">Alle Routen</option></select></label>
+              <label class="check"><input name="centerline" type="checkbox" checked> Mittellinie mit Meterangaben</label>
               <label class="check"><input name="dimensions" type="checkbox" checked> Maßketten (gerade Abschnitte)</label>
+              <label class="opt"><span>Strecke innerhalb der Startgerade</span><select name="throughStart"><option value="dashed">Ränder gestrichelt</option><option value="none">Keine Ränder</option></select></label>
               <label class="opt"><span>Stationierung</span><select name="stations"><option value="0">Aus</option><option value="10">alle 10 m</option><option value="25" selected>alle 25 m</option><option value="50">alle 50 m</option><option value="100">alle 100 m</option></select></label>
               <label class="check"><input name="areas" type="checkbox"> Volumenflächen einzeichnen</label>
             </fieldset>
@@ -115,7 +122,8 @@ export class BlueprintDialog {
             </fieldset>
             <fieldset>
               <legend>Hintergrund</legend>
-              <label class="opt"><span>Unter der Strecke</span><select name="background"><option value="none">Nichts (reiner Plan)</option><option value="scan">Scan, hell in Graustufen</option><option value="contours">Höhenlinien</option><option value="both">Scan und Höhenlinien</option></select></label>
+              <label class="opt"><span>Unter der Strecke</span><select name="background"><option value="none">Nichts (reiner Plan)</option><option value="scan">Scan, hell in Graustufen</option><option value="color">Scan in Farbe (zum Einzeichnen)</option><option value="contours">Höhenlinien</option><option value="both">Scan und Höhenlinien</option></select></label>
+              <label class="opt" data-forscan><span>Deckkraft des Scans <output data-opacity>100 %</output></span><input name="opacity" type="range" min="10" max="100" step="5" value="100"></label>
               <label class="opt" data-forcontours><span>Höhenlinien alle</span><select name="interval"><option value="0.25">0,25 m</option><option value="0.5" selected>0,5 m</option><option value="1">1 m</option><option value="2">2 m</option><option value="5">5 m</option></select></label>
             </fieldset>
             <fieldset>
@@ -151,7 +159,16 @@ export class BlueprintDialog {
     form.addEventListener('submit', (event) => event.preventDefault());
     this.root.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => this.close()));
     this.root.addEventListener('pointerdown', (event) => { if (event.target === this.root) this.close(); });
-    window.addEventListener('keydown', (event) => { if (!this.root.hidden && event.key === 'Escape') this.close(); });
+    window.addEventListener('keydown', (event) => {
+      if (this.root.hidden) return;
+      if (this.drawing && (event.key === 'Escape' || event.key === 'Enter')) { event.preventDefault(); this.stopDrawing(); return; }
+      if (this.drawing && event.key === 'Backspace' && !(event.target as HTMLElement).matches('input, select, textarea')) { event.preventDefault(); this.removeLastEdgePoint(); return; }
+      if (event.key === 'Escape') this.close();
+    });
+    this.preview.addEventListener('click', (event) => this.edgeClick(event));
+    this.preview.addEventListener('dblclick', () => { if (this.drawing) this.stopDrawing(true); });
+    this.root.querySelector('[data-edgedone]')!.addEventListener('click', () => this.stopDrawing());
+    this.root.querySelector('[data-edgeundo]')!.addEventListener('click', () => this.removeLastEdgePoint());
     this.root.querySelector('[data-svg]')!.addEventListener('click', () => this.saveSvg());
     this.root.querySelector('[data-dxf]')!.addEventListener('click', () => this.saveDxf());
     this.root.querySelector('[data-print]')!.addEventListener('click', () => this.print());
@@ -174,6 +191,7 @@ export class BlueprintDialog {
   }
 
   close(): void {
+    this.drawing = null;
     this.root.hidden = true;
     this.preview.innerHTML = '';
     this.last = null;
@@ -198,6 +216,8 @@ export class BlueprintDialog {
       rotation: number('rotation', 0),
       north: number('north', 0),
       features: checked('features'),
+      centerline: checked('centerline'),
+      throughStart: value('throughStart') === 'none' ? 'none' : 'dashed',
       featureLabels: checked('featureLabels'),
       featureTable: checked('featureTable'),
       berms: checked('berms'),
@@ -215,6 +235,7 @@ export class BlueprintDialog {
       areas: checked('areas'),
       background: value('background') as Background,
       interval: number('interval', 0.5),
+      opacity: number('opacity', 100) / 100,
       zoom: number('zoom', 1),
     };
   }
@@ -228,6 +249,8 @@ export class BlueprintDialog {
   private render(): void {
     const s = this.settings();
     (this.root.querySelector('[data-forcontours]') as HTMLElement).hidden = s.background !== 'contours' && s.background !== 'both';
+    (this.root.querySelector('[data-forscan]') as HTMLElement).hidden = s.background !== 'scan' && s.background !== 'color' && s.background !== 'both';
+    (this.root.querySelector('[data-opacity]') as HTMLElement).textContent = `${Math.round(s.opacity * 100)} %`;
     const base = this.source.input({ defaultWidth: s.defaultWidth, minHeight: s.minHeight, allRoutes: s.allRoutes, areas: s.areas });
     this.routes = base.routes;
     // Number the shown features (berms get no number) through all routes.
@@ -259,9 +282,11 @@ export class BlueprintDialog {
         minY: Math.min(...corners.map((p) => p.y)), maxY: Math.max(...corners.map((p) => p.y)),
       };
       const key = [bounds.minX, bounds.minY, bounds.maxX, bounds.maxY].map((v) => v.toFixed(1)).join(',');
-      if (s.background === 'scan' || s.background === 'both') {
-        if (this.bgCache?.key !== key) this.bgCache = { key, value: this.source.background(bounds) };
-        background = this.bgCache.value;
+      if (s.background === 'scan' || s.background === 'color' || s.background === 'both') {
+        const color = s.background === 'color';
+        const bkey = `${key}|${color}`;
+        if (this.bgCache?.key !== bkey) this.bgCache = { key: bkey, value: this.source.background(bounds, color) };
+        background = this.bgCache.value ? { ...this.bgCache.value, opacity: s.opacity } : null;
       }
       if (s.background === 'contours' || s.background === 'both') {
         const ckey = `${key}|${s.interval}`;
@@ -271,6 +296,7 @@ export class BlueprintDialog {
       }
     }
     const svg = toSvg(bp, background);
+    this.lastBp = bp;
     const title = s.title;
     this.last = { svg, dxf: () => toDxf(bp, title), paper: s.paper, landscape: s.orientation === 'landscape' };
     this.preview.innerHTML = svg.replace(/^<\?xml[^>]*>\s*/, '');
@@ -280,6 +306,7 @@ export class BlueprintDialog {
       if (s.zoom > 1) { shown.style.width = `${s.zoom * 100}%`; shown.style.height = 'auto'; shown.style.maxWidth = 'none'; }
       else { shown.style.width = 'auto'; shown.style.height = 'calc(62vh - 24px)'; shown.style.maxWidth = '100%'; }
     }
+    this.showEdgePoints();
     this.info.textContent = routes.length
       ? `${s.paper} ${s.orientation === 'landscape' ? 'quer' : 'hoch'} · Maßstab 1:${bp.scale} · ${routes.length} ${routes.length === 1 ? 'Route' : 'Routen'} · ${no} Features`
       : 'Keine Route mit mindestens zwei Punkten.';
@@ -303,7 +330,10 @@ export class BlueprintDialog {
         <td><input type="checkbox" data-closed ${r.closed ? 'checked' : ''} ${r.role === 'start' ? 'disabled' : ''} title="Vom letzten Punkt zurück zum ersten"></td>
         <td><input type="number" data-finish min="0" step="0.5" value="${r.finishAt !== undefined ? r.finishAt.toFixed(1) : ''}" placeholder="${r.closed ? 'Start' : 'Ende'}" ${r.role === 'start' ? 'disabled' : ''}></td>
         <td>${formatNumber(r.points[r.points.length - 1]?.distance ?? 0, 1)} m</td>
-        <td><button type="button" class="mini" data-reverse title="Fahrtrichtung umkehren">⇄ Richtung</button></td>
+        <td><button type="button" class="mini" data-reverse title="Fahrtrichtung umkehren">⇄ Richtung</button>${r.role === 'start' ? `
+          <button type="button" class="mini${this.drawing?.routeId === r.id && this.drawing.side === 'left' ? ' active' : ''}" data-edge="left" title="Linken Rand (in Fahrtrichtung) in der Vorschau einzeichnen">✎ Linker Rand</button>
+          <button type="button" class="mini${this.drawing?.routeId === r.id && this.drawing.side === 'right' ? ' active' : ''}" data-edge="right" title="Rechten Rand (in Fahrtrichtung) in der Vorschau einzeichnen">✎ Rechter Rand</button>
+          ${r.edges?.left || r.edges?.right ? '<button type="button" class="mini" data-edgeclear title="Eigene Ränder löschen, wieder die Breite verwenden">Ränder ✕</button>' : ''}` : ''}</td>
       </tr>`).join('')}</tbody></table>`;
     this.routeTable.querySelectorAll<HTMLTableRowElement>('tr[data-route]').forEach((row) => {
       const id = row.dataset.route!;
@@ -325,7 +355,101 @@ export class BlueprintDialog {
         this.render();
       });
       row.querySelector<HTMLButtonElement>('[data-reverse]')!.addEventListener('click', () => { this.source.reverse(id); this.render(); });
+      row.querySelectorAll<HTMLButtonElement>('[data-edge]').forEach((button) => button.addEventListener('click', () => this.startDrawing(id, button.dataset.edge as 'left' | 'right')));
+      row.querySelector<HTMLButtonElement>('[data-edgeclear]')?.addEventListener('click', () => {
+        this.drawing = null;
+        this.source.changePlan(id, (plan) => ({ ...plan, edges: undefined }));
+        this.render();
+      });
     });
+  }
+
+  /** Starts drawing an edge of a start straight in the preview; the scan is shown underneath for it. */
+  private startDrawing(routeId: string, side: 'left' | 'right'): void {
+    this.drawing = { routeId, side };
+    this.source.changePlan(routeId, (plan) => ({ ...plan, edges: { ...plan.edges, [side]: [] } }));
+    const bg = this.form().elements.namedItem('background') as HTMLSelectElement;
+    if (bg.value === 'none' || bg.value === 'contours') bg.value = 'color';
+    const route = this.routes.find((r) => r.id === routeId);
+    this.root.querySelector<HTMLElement>('[data-edgetext]')!.textContent =
+      `${side === 'left' ? 'Linken' : 'Rechten'} Rand von „${route?.name ?? ''}“ zeichnen (links/rechts in Fahrtrichtung): in die Vorschau klicken setzt Punkte, vom Startgatter zum Ende. Zoom unter „Vorschau“ hilft beim genauen Setzen. Doppelklick, Enter oder „Fertig“ beendet.`;
+    this.root.querySelector<HTMLElement>('[data-edgehint]')!.hidden = false;
+    this.preview.classList.add('drawing');
+    this.render();
+  }
+
+  private stopDrawing(dropDuplicate = false): void {
+    const drawing = this.drawing;
+    this.drawing = null;
+    this.root.querySelector<HTMLElement>('[data-edgehint]')!.hidden = true;
+    this.preview.classList.remove('drawing');
+    if (drawing) {
+      this.source.changePlan(drawing.routeId, (plan) => {
+        let pts = [...(plan.edges?.[drawing.side] ?? [])];
+        // A double click adds the same point twice.
+        if (dropDuplicate && pts.length > 1) {
+          const a = pts[pts.length - 1];
+          const b = pts[pts.length - 2];
+          if (Math.hypot(a.x - b.x, a.z - b.z) < 0.05) pts = pts.slice(0, -1);
+        }
+        return { ...plan, edges: { ...plan.edges, [drawing.side]: pts.length > 1 ? pts : undefined } };
+      });
+    }
+    this.render();
+  }
+
+  private removeLastEdgePoint(): void {
+    const drawing = this.drawing;
+    if (!drawing) return;
+    this.source.changePlan(drawing.routeId, (plan) => ({ ...plan, edges: { ...plan.edges, [drawing.side]: (plan.edges?.[drawing.side] ?? []).slice(0, -1) } }));
+    this.render();
+  }
+
+  /** Paper millimetres of a mouse position over the preview's sheet. */
+  private paperPoint(event: MouseEvent): PlanPoint | null {
+    const svg = this.preview.querySelector('svg');
+    const matrix = svg?.getScreenCTM();
+    if (!svg || !matrix) return null;
+    const p = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+    return { x: p.x, y: p.y };
+  }
+
+  private edgeClick(event: MouseEvent): void {
+    const drawing = this.drawing;
+    const bp = this.lastBp;
+    if (!drawing || !bp) return;
+    const paper = this.paperPoint(event);
+    if (!paper) return;
+    const plan = bp.unrotate(bp.fromPaper(paper));
+    this.source.changePlan(drawing.routeId, (p) => ({ ...p, edges: { ...p.edges, [drawing.side]: [...(p.edges?.[drawing.side] ?? []), { x: plan.x, z: -plan.y }] } }));
+    this.render();
+  }
+
+  /** While drawing, marks the points of the edge being drawn on the sheet. */
+  private showEdgePoints(): void {
+    const drawing = this.drawing;
+    const bp = this.lastBp;
+    const svg = this.preview.querySelector('svg');
+    if (!drawing || !bp || !svg) return;
+    const route = this.routes.find((r) => r.id === drawing.routeId);
+    const pts = (route?.edges?.[drawing.side] ?? []).map((p) => bp.toPaper(bp.rotate(p)));
+    const ns = 'http://www.w3.org/2000/svg';
+    const g = document.createElementNS(ns, 'g');
+    if (pts.length > 1) {
+      const line = document.createElementNS(ns, 'polyline');
+      line.setAttribute('points', pts.map((p) => `${p.x},${p.y}`).join(' '));
+      line.setAttribute('style', 'fill:none;stroke:#e63e6d;stroke-width:0.5');
+      g.append(line);
+    }
+    pts.forEach((p, i) => {
+      const c = document.createElementNS(ns, 'circle');
+      c.setAttribute('cx', String(p.x));
+      c.setAttribute('cy', String(p.y));
+      c.setAttribute('r', i === pts.length - 1 ? '1.1' : '0.8');
+      c.setAttribute('style', 'fill:#e63e6d;stroke:#fff;stroke-width:0.25');
+      g.append(c);
+    });
+    svg.append(g);
   }
 
   /** Changes a feature: a hand-set one in place; a recognised one becomes hand-set with the change. */

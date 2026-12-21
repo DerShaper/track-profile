@@ -357,6 +357,8 @@ export interface RoutePlan {
   /** Finish line, metres along the route. */
   finishAt?: number;
   features?: PlanFeature[];
+  /** Edges drawn by hand in model x/z (start straights): left and right in the direction of travel. */
+  edges?: { left?: { x: number; z: number }[]; right?: { x: number; z: number }[] };
 }
 
 export type DetectedFeature = Omit<BlueprintFeature, 'no' | 'name'>;
@@ -517,7 +519,7 @@ function joinSegments(segments: [number, number, number, number][]): [number, nu
 
 // ---------------------------------------------------------------- drawing model
 
-export type Layer = 'KONTUR' | 'MITTELLINIE' | 'FEATURES' | 'BOESCHUNG' | 'BEMASSUNG' | 'TEXT' | 'STATIONEN' | 'START_ZIEL' | 'HOEHENLINIEN' | 'HOEHENLINIEN_HAUPT' | 'FLAECHEN' | 'RAHMEN';
+export type Layer = 'KONTUR' | 'KONTUR_VERDECKT' | 'MITTELLINIE' | 'FEATURES' | 'BOESCHUNG' | 'BEMASSUNG' | 'TEXT' | 'STATIONEN' | 'START_ZIEL' | 'HOEHENLINIEN' | 'HOEHENLINIEN_HAUPT' | 'FLAECHEN' | 'RAHMEN';
 
 export const LAYERS: { name: Layer; label: string; color: number; ltype: 'CONTINUOUS' | 'CENTER' | 'DASHED'; stroke: number; css: string }[] = [
   { name: 'HOEHENLINIEN', label: 'Höhenlinien', color: 8, ltype: 'CONTINUOUS', stroke: 0.13, css: 'stroke:#9aa7ab' },
@@ -527,6 +529,7 @@ export const LAYERS: { name: Layer; label: string; color: number; ltype: 'CONTIN
   { name: 'BOESCHUNG', label: 'Böschung', color: 3, ltype: 'CONTINUOUS', stroke: 0.18, css: 'stroke:#111' },
   { name: 'FEATURES', label: 'Features', color: 5, ltype: 'CONTINUOUS', stroke: 0.35, css: 'stroke:#111' },
   { name: 'KONTUR', label: 'Kontur', color: 7, ltype: 'CONTINUOUS', stroke: 0.5, css: 'stroke:#111' },
+  { name: 'KONTUR_VERDECKT', label: 'Kontur in der Startgerade', color: 8, ltype: 'DASHED', stroke: 0.35, css: 'stroke:#111;stroke-dasharray:2 1.2' },
   { name: 'START_ZIEL', label: 'Start und Ziel', color: 1, ltype: 'CONTINUOUS', stroke: 0.7, css: 'stroke:#111' },
   { name: 'STATIONEN', label: 'Stationen', color: 8, ltype: 'CONTINUOUS', stroke: 0.18, css: 'stroke:#111' },
   { name: 'BEMASSUNG', label: 'Bemaßung', color: 4, ltype: 'CONTINUOUS', stroke: 0.18, css: 'stroke:#111' },
@@ -569,6 +572,8 @@ export interface BlueprintRoute {
   role: 'track' | 'start';
   /** Finish line, metres along the route (default: the end, or the start of a loop). */
   finishAt?: number;
+  /** Edges drawn by hand (plan coordinates before rotation), used instead of the track width (start straights). */
+  edges?: { left?: PlanPoint[]; right?: PlanPoint[] };
   features: BlueprintFeature[];
 }
 
@@ -582,6 +587,10 @@ export interface BlueprintOptions {
   /** Direction of north, clockwise from the scan's top (degrees). */
   north: number;
   features: boolean;
+  /** Centre line with stations and direction arrow. */
+  centerline: boolean;
+  /** Edges of the track where it runs through a start straight: dashed or left out. */
+  throughStart: 'dashed' | 'none';
   featureLabels: boolean;
   berms: boolean;
   dimensions: boolean;
@@ -667,6 +676,7 @@ export function buildBlueprint(input: BlueprintInput, o: BlueprintOptions): Blue
   input.routes.forEach((route, k) => {
     const extra = Math.max(0, ...route.features.map((f) => (f.kind === 'berm' ? bermBulge(f, route.width) : f.height * o.flank)));
     for (const p of paths[k].p) grow(p, route.width / 2 + extra);
+    for (const p of [...(route.edges?.left ?? []), ...(route.edges?.right ?? [])]) grow(rotate(p));
   });
   for (const area of input.areas) for (const p of area.points) grow(rotate(p));
   if (!Number.isFinite(ext.minX)) { ext.minX = ext.minY = -10; ext.maxX = ext.maxY = 10; }
@@ -725,45 +735,95 @@ export function buildBlueprint(input: BlueprintInput, o: BlueprintOptions): Blue
   // Simplification tolerance for edges: 0.05 mm on paper.
   const tol = mm(0.05);
   const hasStartStraight = input.routes.some((r) => r.role === 'start');
+  /** Left and right edge of a route: drawn by hand, or at half the track width from the centre line. */
+  const edgesOf = (route: BlueprintRoute, path: RoutePath) => {
+    const half = route.width / 2;
+    const L = path.length;
+    const step = Math.max(Math.min(0.25, L / 400), mm(0.4), 0.05);
+    const stations: number[] = [];
+    for (let s = 0; s < L; s += step) stations.push(s);
+    stations.push(L);
+    const own = (pts: PlanPoint[] | undefined) => {
+      if (!pts || pts.length < 2) return null;
+      const out = pts.map(rotate);
+      // Drawn from the end towards the start: turn round so both edges run in the direction of travel.
+      const p0 = path.at(0);
+      const first = Math.hypot(out[0].x - p0.x, out[0].y - p0.y);
+      const last = Math.hypot(out[out.length - 1].x - p0.x, out[out.length - 1].y - p0.y);
+      return last < first ? out.reverse() : out;
+    };
+    const left = own(route.edges?.left);
+    const right = own(route.edges?.right);
+    return {
+      stations,
+      left: left ?? stations.map((s) => path.offset(s, half)),
+      right: right ?? stations.map((s) => path.offset(s, -half)),
+    };
+  };
+  // Outlines of the start straights: the track's edges inside them are dashed or left out.
+  const startAreas = input.routes.flatMap((route, r) => {
+    if (route.role !== 'start' || paths[r].d.length < 2) return [];
+    const { left, right } = edgesOf(route, paths[r]);
+    return [[...left, ...[...right].reverse()]];
+  });
+  const insideStart = (p: PlanPoint) => startAreas.some((poly) => insidePolygon(p, poly));
+  /** Draws an edge, dashed or left out where it runs inside a start straight. */
+  const edgeLine = (pts: PlanPoint[], closed: boolean, clip: boolean) => {
+    if (!clip || !startAreas.length) { line('KONTUR', simplify(pts, tol), closed); return; }
+    let run: PlanPoint[] = [];
+    let inside = insideStart(pts[0]);
+    const flush = () => {
+      if (run.length < 2) return;
+      if (!inside) line('KONTUR', simplify(run, tol));
+      else if (o.throughStart === 'dashed') line('KONTUR_VERDECKT', simplify(run, tol));
+    };
+    const all = closed ? [...pts, pts[0]] : pts;
+    for (const p of all) {
+      const now = insideStart(p);
+      run.push(p);
+      if (now !== inside) { flush(); run = [p]; inside = now; }
+    }
+    flush();
+  };
   input.routes.forEach((route, r) => {
     const path = paths[r];
     if (path.d.length < 2) return;
     const half = route.width / 2;
     const L = path.length;
     const isStart = route.role === 'start';
-    const step = Math.max(Math.min(0.25, L / 400), mm(0.4), 0.05);
-    const stations: number[] = [];
-    for (let s = 0; s < L; s += step) stations.push(s);
-    stations.push(L);
-    const leftEdge = stations.map((s) => path.offset(s, half));
-    const rightEdge = stations.map((s) => path.offset(s, -half));
+    const { stations, left: leftEdge, right: rightEdge } = edgesOf(route, path);
     const centre = stations.map((s) => path.at(s));
-    line('KONTUR', simplify(leftEdge, tol), route.closed);
-    line('KONTUR', simplify(rightEdge, tol), route.closed);
-    if (!isStart) line('MITTELLINIE', simplify(centre, tol), route.closed);
+    edgeLine(leftEdge, !!route.closed, !isStart);
+    edgeLine(rightEdge, !!route.closed, !isStart);
+    if (!isStart && o.centerline) line('MITTELLINIE', simplify(centre, tol), route.closed);
     // Open ends of the track (a start straight runs into the track at its end).
-    if (!route.closed) {
-      line('KONTUR', [leftEdge[0], rightEdge[0]]);
-      if (!isStart) line('KONTUR', [leftEdge[leftEdge.length - 1], rightEdge[rightEdge.length - 1]]);
+    if (!route.closed && !isStart) {
+      if (!insideStart(path.at(0))) line('KONTUR', [leftEdge[0], rightEdge[0]]);
+      if (!insideStart(path.at(L))) line('KONTUR', [leftEdge[leftEdge.length - 1], rightEdge[rightEdge.length - 1]]);
     }
     const behind = (p: PlanPoint, dir: PlanPoint, by: number) => ({ x: p.x - dir.x * by, y: p.y - dir.y * by });
     const acrossText = (dir: PlanPoint) => readable({ x: -dir.y, y: dir.x });
 
     if (isStart) {
-      // Start gate: a heavy line across with the gate stalls behind it.
-      const at = Math.min(mm(1.5), L / 4);
-      line('START_ZIEL', [path.offset(at, half), path.offset(at, -half)]);
-      const stalls = Math.max(2, Math.round(route.width / 1));
-      for (let i = 1; i < stalls; i++) {
-        const off = -half + (route.width * i) / stalls;
-        line('START_ZIEL', [path.offset(at, off), path.offset(at + Math.min(1.5, L / 4), off)], false, 0.25);
-      }
+      // Start gate across the first edge points, with the gate stalls behind it.
+      const a = leftEdge[0];
+      const b = rightEdge[0];
+      line('START_ZIEL', [a, b]);
+      const gate = Math.hypot(b.x - a.x, b.y - a.y);
       const d0 = path.dir(0, 1.5);
-      text('TEXT', behind(path.at(0), d0, mm(3.5)), 'START', 3, acrossText(d0), 'center', true, true);
+      const stalls = Math.max(2, Math.round(gate));
+      const deep = Math.min(1.5, L / 4);
+      for (let i = 1; i < stalls; i++) {
+        const t = i / stalls;
+        const p = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+        line('START_ZIEL', [p, { x: p.x + d0.x * deep, y: p.y + d0.y * deep }], false, 0.25);
+      }
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      text('TEXT', behind(mid, d0, mm(3.5)), 'START', 3, acrossText(d0), 'center', true, true);
     } else {
       const finish = route.finishAt !== undefined ? Math.min(Math.max(route.finishAt, 0), L) : route.closed ? 0 : L;
-      if (!route.closed) {
-        // Start line unless a start straight leads in.
+      if (!route.closed && !insideStart(path.at(0))) {
+        // Start line, unless the track begins inside a start straight.
         const d0 = path.dir(0, 1.5);
         line('START_ZIEL', [path.offset(Math.min(mm(1.2), L / 4), half + mm(1.5)), path.offset(Math.min(mm(1.2), L / 4), -half - mm(1.5))]);
         if (!hasStartStraight) text('TEXT', behind(path.at(0), d0, mm(3.5)), 'START', 3, acrossText(d0), 'center', true, true);
@@ -789,7 +849,7 @@ export function buildBlueprint(input: BlueprintInput, o: BlueprintOptions): Blue
     text('TEXT', path.offset(nameAt, nameSide * (half + mm(4))), route.name, 3.5, readable(nameDir), 'center', true, true);
 
     // Stations: a short tick across the centre line with the distance.
-    if (o.stations > 0 && !isStart) {
+    if (o.stations > 0 && o.centerline && !isStart) {
       for (let s = o.stations; s < L - mm(4); s += o.stations) {
         const n = path.left(s);
         const p = path.at(s);
@@ -1067,6 +1127,17 @@ function drawFeature(out: Prim[], path: RoutePath, half: number, f: BlueprintFea
     }
   }
   return reach;
+}
+
+/** Whether a point lies inside a polygon (even-odd rule). */
+function insidePolygon(p: PlanPoint, poly: PlanPoint[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i];
+    const b = poly[j];
+    if ((a.y > p.y) !== (b.y > p.y) && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
 }
 
 /** Arrow along `dir` with its tip `length` ahead of `at`. */

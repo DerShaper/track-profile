@@ -759,6 +759,8 @@ function reverseRoute(route: Route): void {
     route.plan = {
       ...plan,
       finishAt: plan.finishAt !== undefined ? mirror(plan.finishAt) : undefined,
+      // Left and right swap with the direction of travel.
+      edges: plan.edges ? { left: plan.edges.right, right: plan.edges.left } : undefined,
       features: plan.features?.map((f) => {
         const a = mirror(f.end);
         const b = mirror(f.start);
@@ -1682,6 +1684,9 @@ function parsePlan(value: unknown): RoutePlan | undefined {
   const plan: RoutePlan = {};
   if (v.role === 'start') plan.role = 'start';
   if (isNumber(v.finishAt) && v.finishAt >= 0) plan.finishAt = v.finishAt;
+  const edge = (value: unknown) => Array.isArray(value) && value.length > 1 ? routePoints(value) : undefined;
+  const e = v.edges as Record<string, unknown> | undefined;
+  if (e && typeof e === 'object' && (edge(e.left) || edge(e.right))) plan.edges = { left: edge(e.left), right: edge(e.right) };
   if (Array.isArray(v.features)) {
     plan.features = v.features.slice(0, 500).flatMap((item: unknown): PlanFeature[] => {
       const f = item as Record<string, unknown> | null;
@@ -2391,6 +2396,10 @@ function blueprintRoute(route: Route, defaultWidth: number, minHeight: number): 
   return {
     id: route.id, name: route.name, width, points, closed: !!route.closed && route.points.length > 2,
     role: route.plan?.role ?? 'track', finishAt: route.plan?.finishAt,
+    edges: route.plan?.edges ? {
+      left: route.plan.edges.left?.map((p) => ({ x: p.x, y: -p.z })),
+      right: route.plan.edges.right?.map((p) => ({ x: p.x, y: -p.z })),
+    } : undefined,
     merged: mergeFeatures(detected, route.plan?.features ?? []),
   };
 }
@@ -2426,7 +2435,7 @@ function heightGrid(bounds: PlanBounds): HeightGrid {
 }
 
 /** The scan straight from above (orthographic) over a plan rectangle, as a light grey JPEG. */
-function scanFromAbove(bounds: PlanBounds): { href: string; topLeft: PlanPoint; topRight: PlanPoint; bottomLeft: PlanPoint; opacity: number } | null {
+function scanFromAbove(bounds: PlanBounds, color = false): { href: string; topLeft: PlanPoint; topRight: PlanPoint; bottomLeft: PlanPoint; opacity: number } | null {
   if (!scan) return null;
   const w = bounds.maxX - bounds.minX;
   const d = bounds.maxY - bounds.minY;
@@ -2469,11 +2478,11 @@ function scanFromAbove(bounds: PlanBounds): { href: string; topLeft: PlanPoint; 
     scene.background = saved.background;
     renderer.render(scene, camera);
   }
-  // Grey and light, so the drawing stays readable on top of it.
+  // Grey and light, so the drawing stays readable on top of it (unless the colours are wanted for drawing edges).
   const ctx = out.getContext('2d')!;
   const image = ctx.getImageData(0, 0, width, height);
   const px = image.data;
-  for (let i = 0; i < px.length; i += 4) {
+  for (let i = 0; !color && i < px.length; i += 4) {
     const grey = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
     const light = 255 - (255 - grey) * 0.45;
     px[i] = px[i + 1] = px[i + 2] = light;
@@ -2503,7 +2512,7 @@ const blueprintDialog = new BlueprintDialog({
       points: c.points.map((p) => ({ x: p.x, y: -p.z })),
     }));
   },
-  background: (bounds) => scanFromAbove(bounds),
+  background: (bounds, color) => scanFromAbove(bounds, color),
   changePlan: (routeId, change) => {
     const route = routes.find((r) => r.id === routeId);
     if (!route) return;

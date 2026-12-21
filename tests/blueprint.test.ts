@@ -22,7 +22,7 @@ function bump(at: number, up: number, top: number, down: number, h: number) {
 
 const OPTIONS: BlueprintOptions = {
   paper: 'A3', orientation: 'landscape', scale: 0, rotation: 0, north: 0,
-  features: true, featureLabels: true, berms: true, dimensions: true, stations: 10, flank: 1, featureTable: true,
+  features: true, centerline: true, throughStart: 'dashed', featureLabels: true, berms: true, dimensions: true, stations: 10, flank: 1, featureTable: true,
   title: 'Testplan', siteName: 'Pumptrack', address: '', date: '21.12.2026', scanDate: '',
 };
 
@@ -212,5 +212,32 @@ describe('route settings and features set by hand', () => {
     expect(bp.plan.filter((p) => p.t === 'fill' && p.layer === 'START_ZIEL').length).toBeGreaterThan(2);
     // Berm: a closed half-moon outline on the BOESCHUNG layer.
     expect(bp.plan.some((p) => p.t === 'line' && p.layer === 'BOESCHUNG' && p.closed)).toBe(true);
+  });
+});
+
+describe('start straight with edges drawn by hand', () => {
+  it('uses the drawn edges and dashes the track inside the start straight', () => {
+    // Track along y = 0 from x = 0 to 60; start straight funnel from x = -10 (12 m wide) to x = 20 (4 m wide).
+    const track: BlueprintRoute = { id: 't', name: 'Strecke', width: 3, closed: false, role: 'track', points: straight(60, () => 0).map((p) => ({ x: p.x, y: 0, distance: p.distance })), features: [] };
+    const start: BlueprintRoute = {
+      id: 's', name: 'Startgerade', width: 6, closed: false, role: 'start',
+      points: straight(30, () => 0).map((p) => ({ x: p.x - 10, y: 0, distance: p.distance })),
+      edges: { left: [{ x: -10, y: 6 }, { x: 20, y: 2 }], right: [{ x: 20, y: -2 }, { x: -10, y: -6 }] },
+      features: [],
+    };
+    const input = { routes: [track, start], areas: [], contours: [], zeroNote: '' };
+    const dashed = buildBlueprint(input, OPTIONS);
+    const hidden = dashed.plan.filter((p) => p.t === 'line' && p.layer === 'KONTUR_VERDECKT');
+    expect(hidden.length).toBe(2);
+    // The dashed part ends where the track leaves the start straight (about x = 20 for a 3 m track in a 4 m end).
+    for (const h of hidden) if (h.t === 'line') expect(Math.max(...h.pts.map((p) => p.x))).toBeLessThan(21);
+    // Drawn edges are used (12 m wide at the gate), the right one turned to run in the direction of travel.
+    const gate = dashed.plan.find((p) => p.t === 'line' && p.layer === 'START_ZIEL' && !p.width);
+    expect(gate && gate.t === 'line' && Math.hypot(gate.pts[0].x - gate.pts[1].x, gate.pts[0].y - gate.pts[1].y)).toBeCloseTo(12);
+    const none = buildBlueprint(input, { ...OPTIONS, throughStart: 'none' });
+    expect(none.plan.some((p) => p.t === 'line' && p.layer === 'KONTUR_VERDECKT')).toBe(false);
+    // No centre line or stations when switched off.
+    const plain = buildBlueprint(input, { ...OPTIONS, centerline: false });
+    expect(plain.plan.some((p) => p.layer === 'MITTELLINIE' || p.layer === 'STATIONEN')).toBe(false);
   });
 });

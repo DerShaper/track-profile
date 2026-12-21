@@ -242,3 +242,9 @@ button.wide{width:100%;margin-top:8px}
 .feature-add button{background:#fff;color:#1d3640;border:1px solid #c5d6dc;padding:5px 10px;font-weight:600}
 .feature-add button:hover{background:var(--brand-tint)}
 .route-tools button{flex:1;font-size:11px;padding:6px 4px}
+.blueprint-preview.drawing svg{cursor:crosshair}
+.edge-hint{display:flex;gap:8px;align-items:center;background:#fff4d6;border:1px solid #f0c75e;border-radius:8px;padding:8px 10px;font-size:12px;color:#5a4300}
+.edge-hint span{flex:1}
+.edge-hint button{background:#fff;color:#1d3640;border:1px solid #c5d6dc;padding:5px 9px;font-weight:600;font-size:12px}
+.edge-hint button.primary{background:var(--brand);color:#fff;border-color:var(--brand)}
+.feature-table .mini.active{background:#e63e6d;color:#fff;border-color:#e63e6d}

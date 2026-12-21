@@ -1,6 +1,6 @@
 import { drawRider, RIDER_EXTENT, RIDER_FEET_X } from './rider';
 import {
-  dimensionGeometry, fitScale, gridSteps, locateOnSamples,
+  angleGeometry, dimensionGeometry, fitScale, gridSteps, locateOnSamples,
   type Dimension, type DimensionKind, type ProfilePoint, type Sample,
 } from './profile';
 
@@ -49,7 +49,7 @@ const BRAND = '#166a82';
 const HIT = 7;
 const SNAP = 11;
 
-export const KIND_LABELS: Record<DimensionKind, string> = { aligned: 'Ausgerichtet', horizontal: 'Horizontal', vertical: 'Vertikal', height: 'Höhenkote' };
+export const KIND_LABELS: Record<DimensionKind, string> = { aligned: 'Ausgerichtet', horizontal: 'Horizontal', vertical: 'Vertikal', angle: 'Winkel', height: 'Höhenkote' };
 
 /** Dimension values are shown in steps of 5 cm. */
 export const DIMENSION_STEP = 0.05;
@@ -77,6 +77,11 @@ export function formatHeight(value: number): string {
   return `${rounded > 0 ? '+' : rounded < 0 ? '−' : '±'}${num(Math.abs(rounded))} m`;
 }
 
+/** Angle in degrees with one decimal, e.g. "28,5°". */
+export function formatAngle(degrees: number): string {
+  return `${num(degrees, 1)}°`;
+}
+
 /** Round to the dimension step (5 cm). */
 export function roundToStep(value: number, step = DIMENSION_STEP): number {
   return Math.round(value / step) * step;
@@ -85,6 +90,7 @@ export function roundToStep(value: number, step = DIMENSION_STEP): number {
 /** Text shown for a dimension, in 5 cm steps (heights relative to the local zero). */
 export function dimensionText(dim: Dimension, zero: number): string {
   const value = dimensionGeometry(dim).value;
+  if (dim.kind === 'angle') return formatAngle(value);
   return dim.kind === 'height' ? formatHeight(roundToStep(value - zero)) : formatMetres(roundToStep(value));
 }
 
@@ -332,7 +338,7 @@ export class ProfileChart {
     const e = this.toScreen(g.end);
     return {
       a: this.toScreen(dim.a), b: this.toScreen(dim.b), s, e,
-      label: dim.kind === 'height' ? e : { x: (s.x + e.x) / 2, y: (s.y + e.y) / 2 },
+      label: dim.kind === 'height' ? e : dim.kind === 'angle' ? this.toScreen(angleGeometry(dim).label) : { x: (s.x + e.x) / 2, y: (s.y + e.y) / 2 },
     };
   }
 
@@ -352,7 +358,7 @@ export class ProfileChart {
     let bestDistance = HIT;
     for (const dim of this.visibleDimensions()) {
       const g = this.dimensionScreen(dim);
-      const distance = Math.min(
+      const distance = dim.kind === 'angle' ? this.angleDistance(p, dim, g) : Math.min(
         distanceToSegment(p, g.s, g.e),
         dim.kind === 'height' ? Infinity : distanceToSegment(p, g.a, g.s),
         dim.kind === 'height' ? Infinity : distanceToSegment(p, g.b, g.e),
@@ -361,6 +367,19 @@ export class ProfileChart {
       if (distance < bestDistance) { best = dim; bestDistance = distance; }
     }
     return best;
+  }
+
+  /** Screen distance to an angle dimension: its measured line, its arc or its label. */
+  private angleDistance(p: Screen, dim: Dimension, g: { a: Screen; b: Screen; s: Screen; e: Screen; label: Screen }): number {
+    const v = this.toScreen(angleGeometry(dim).vertex);
+    const r = Math.hypot(g.s.x - v.x, g.s.y - v.y);
+    // The arc counts only between its ends: close to the chord's side of the vertex.
+    const nearArc = Math.min(Math.hypot(p.x - g.s.x, p.y - g.s.y), Math.hypot(p.x - g.e.x, p.y - g.e.y), Math.hypot(p.x - g.label.x, p.y - g.label.y)) <= r;
+    return Math.min(
+      distanceToSegment(p, g.a, g.b),
+      nearArc ? Math.abs(Math.hypot(p.x - v.x, p.y - v.y) - r) : Infinity,
+      Math.hypot(p.x - g.label.x, p.y - g.label.y) - 22,
+    );
   }
 
   private select(id: string | null): void {
@@ -792,6 +811,11 @@ export class ProfileChart {
     ctx.fillStyle = color;
     ctx.lineWidth = 1.2 * k;
 
+    if (dim.kind === 'angle') {
+      this.drawAngle(ctx, dim, toScreen, k, f, color, text, preview);
+      return;
+    }
+
     if (dim.kind === 'height') {
       // Level marker: triangle pointing at the measured point, leader line to the label.
       const a = toScreen(dim.a);
@@ -889,5 +913,80 @@ export class ProfileChart {
     if (angle > Math.PI / 2) angle -= Math.PI;
     if (angle <= -Math.PI / 2) angle += Math.PI;
     this.drawLabel(ctx, text, mid, angle, f, color);
+  }
+
+  /**
+   * Angle dimension: the measured line (extended to the arc if needed), a dashed horizontal reference through
+   * the vertex and an arc with arrows between them. The profile is drawn 1:1, so the angle on screen is true.
+   */
+  private drawAngle(ctx: CanvasRenderingContext2D, dim: Dimension, toScreen: (p: ProfilePoint) => Screen, k: number, f: number, color: string, text: string, preview: boolean): void {
+    const g = angleGeometry(dim);
+    const v = toScreen(g.vertex);
+    const s = toScreen(g.start);
+    const e = toScreen(g.end);
+    const r = Math.hypot(s.x - v.x, s.y - v.y);
+    const a = toScreen(dim.a);
+    const b = toScreen(dim.b);
+    if (preview) ctx.setLineDash([5 * k, 3 * k]);
+    // Measured line, extended past the arc where the arc is larger than the line.
+    const lineLength = Math.hypot(b.x - a.x, b.y - a.y);
+    const ux = (e.x - v.x) / (r || 1);
+    const uy = (e.y - v.y) / (r || 1);
+    const over = 8 * f;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    if (r + over > lineLength || Math.hypot(e.x - a.x, e.y - a.y) > lineLength || Math.hypot(e.x - b.x, e.y - b.y) > lineLength) {
+      ctx.moveTo(v.x, v.y);
+      ctx.lineTo(v.x + ux * (r + over), v.y + uy * (r + over));
+    }
+    ctx.stroke();
+    // Horizontal reference line through the vertex.
+    ctx.setLineDash([6 * f, 4 * f]);
+    ctx.beginPath();
+    ctx.moveTo(v.x, v.y);
+    ctx.lineTo(v.x + Math.sign(s.x - v.x || 1) * (r + over), v.y);
+    ctx.stroke();
+    ctx.setLineDash(preview ? [5 * k, 3 * k] : []);
+    // Arc from the horizontal to the measured line, the short way round.
+    const a0 = Math.atan2(s.y - v.y, s.x - v.x);
+    const a1 = Math.atan2(e.y - v.y, e.x - v.x);
+    let sweep = a1 - a0;
+    while (sweep > Math.PI) sweep -= 2 * Math.PI;
+    while (sweep <= -Math.PI) sweep += 2 * Math.PI;
+    ctx.beginPath();
+    ctx.arc(v.x, v.y, r, a0, a0 + sweep, sweep < 0);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // Arrows at both arc ends, pointing along the arc onto the lines.
+    const arrowLength = Math.min(9 * f, Math.abs(sweep) * r * 0.4);
+    if (arrowLength > 2 * f) {
+      const halfWidth = arrowLength * 0.36;
+      const dir = Math.sign(sweep) || 1;
+      const arrow = (angle: number, towards: number) => {
+        const tip = { x: v.x + Math.cos(angle) * r, y: v.y + Math.sin(angle) * r };
+        // Tangent pointing in the direction of travel along the arc towards this end.
+        const tx = -Math.sin(angle) * towards;
+        const ty = Math.cos(angle) * towards;
+        const bx = tip.x - tx * arrowLength;
+        const by = tip.y - ty * arrowLength;
+        ctx.beginPath();
+        ctx.moveTo(tip.x, tip.y);
+        ctx.lineTo(bx - ty * halfWidth, by + tx * halfWidth);
+        ctx.lineTo(bx + ty * halfWidth, by - tx * halfWidth);
+        ctx.closePath();
+        ctx.fill();
+      };
+      arrow(a0, -dir);
+      arrow(a0 + sweep, dir);
+    }
+    // Label on the arc's bisector, pushed outward so it does not sit on the arc.
+    ctx.font = this.labelFont(f);
+    const textWidth = ctx.measureText(text).width;
+    const label = toScreen(g.label);
+    const lx = (label.x - v.x) / (r || 1);
+    const ly = (label.y - v.y) / (r || 1);
+    const push = Math.abs(lx) * (textWidth / 2 + 6 * f) + Math.abs(ly) * 11 * f;
+    this.drawLabel(ctx, text, { x: label.x + lx * push, y: label.y + ly * push }, 0, f, color);
   }
 }

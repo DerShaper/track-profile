@@ -105,7 +105,7 @@ app.innerHTML = `
             <div><h2><button id="profile-toggle" class="collapse-toggle" aria-expanded="true" title="Höhenprofil einklappen"><span class="chevron">▾</span></button>Höhenprofil <span id="profile-route" class="route-chip"></span></h2><p>Horizontale Distanz und relative Höhe · Maßstab 1:1</p></div>
             <div class="row">
               <button id="dim-tool" disabled title="Bemaßung zeichnen (D)">⟷ Bemaßen</button>
-              <select id="dim-kind" title="Bemaßungsart"><option value="aligned">Ausgerichtet</option><option value="horizontal">Horizontal</option><option value="vertical">Vertikal</option><option value="height">Höhenkote</option></select>
+              <select id="dim-kind" title="Bemaßungsart"><option value="aligned">Ausgerichtet</option><option value="horizontal">Horizontal</option><option value="vertical">Vertikal</option><option value="angle">Winkel</option><option value="height">Höhenkote</option></select>
               <button id="dim-delete" disabled>Bemaßung löschen</button>
               <button id="fit">Profil einpassen</button>
             </div>
@@ -654,7 +654,7 @@ routeList.addEventListener('focusout', (event) => {
 // ---------------------------------------------------------------- layers panel (3D viewport)
 
 const layersBody = element<HTMLDivElement>('layers-body');
-const DIM_ICONS: Record<string, string> = { aligned: '⤢', horizontal: '↔', vertical: '↕', height: '▼' };
+const DIM_ICONS: Record<string, string> = { aligned: '⤢', horizontal: '↔', vertical: '↕', angle: '∠', height: '▼' };
 
 function renderLayers(): void {
   const focused = document.activeElement;
@@ -847,6 +847,7 @@ function updateHelp(): void {
     : 'Navigieren · ziehen dreht · Rechtsklick + ziehen verschiebt · Mausrad zoomt zum Mauszeiger';
   element<HTMLElement>('chart-help').textContent = selectionMode !== 'none' ? 'Einen Punkt im Profil anklicken'
     : dimensionTool && chart.dimensionKind === 'height' ? 'Höhenkote: Punkt anklicken, dann Beschriftung platzieren · Alt: ohne Einrasten · Esc bricht ab · D beendet'
+    : dimensionTool && chart.dimensionKind === 'angle' ? 'Winkel: zwei Punkte auf der Rampe anklicken (z. B. kurz vor der Kante und die Kante), dann den Bogen platzieren · der Bogen sitzt am näheren Punkt · Alt: ohne Einrasten · Esc bricht ab · D beendet'
     : dimensionTool ? 'Start, Ende, dann Maßlinie anklicken · Shift: waagerecht/senkrecht · Alt: ohne Einrasten · Esc bricht ab · D beendet'
     : 'Mausrad zoomt zum Mauszeiger · ziehen verschiebt · Bemaßung anklicken zum Verschieben · Rechtsklick zum Bearbeiten';
 }

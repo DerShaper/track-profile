@@ -23,12 +23,14 @@ export interface ProfilePoint {
   h: number;
 }
 
-export type DimensionKind = 'aligned' | 'horizontal' | 'vertical' | 'height';
-export const DIMENSION_KINDS: DimensionKind[] = ['aligned', 'horizontal', 'vertical', 'height'];
+export type DimensionKind = 'aligned' | 'horizontal' | 'vertical' | 'angle' | 'height';
+export const DIMENSION_KINDS: DimensionKind[] = ['aligned', 'horizontal', 'vertical', 'angle', 'height'];
 
 /**
  * A SketchUp-style dimension: measured between a and b, with the dimension line passing through `at`.
  * A 'height' dimension is a level marker at `a` (b equals a) with its label at `at`.
+ * An 'angle' dimension measures the inclination of the line a–b against the horizontal (e.g. a take-off angle);
+ * the arc is centred on the end point nearer to `at` and passes through `at`.
  */
 export interface Dimension {
   id: string;
@@ -206,8 +208,57 @@ export function reanchorDimension(samples: Sample[], dim: Dimension): Dimension 
   return { ...dim, a, b, at: { d: a.d + anchors.at.dd, h: a.h + anchors.at.dh } };
 }
 
+export interface AngleGeometry {
+  /** End point of the measured line at which the arc is centred. */
+  vertex: ProfilePoint;
+  /** Unit direction of the measured line from the vertex, towards the side of the arc. */
+  line: { d: number; h: number };
+  /** Horizontal reference direction from the vertex (+1 or −1 in d). */
+  horizontal: 1 | -1;
+  /** Arc radius in metres. */
+  radius: number;
+  /** Arc ends (on the horizontal and on the measured line) and the label position on the arc. */
+  start: ProfilePoint;
+  end: ProfilePoint;
+  label: ProfilePoint;
+  /** Angle against the horizontal in degrees, 0–90. */
+  value: number;
+}
+
+/**
+ * Angle of the line a–b against the horizontal. The arc is centred on whichever end is nearer to `at`;
+ * placing `at` behind the vertex draws the arc on the opposite side (same value).
+ */
+export function angleGeometry(dim: Dimension): AngleGeometry {
+  const { a, b, at } = dim;
+  const nearA = Math.hypot(at.d - a.d, at.h - a.h) <= Math.hypot(at.d - b.d, at.h - b.h);
+  const vertex = nearA ? a : b;
+  const other = nearA ? b : a;
+  const length = Math.hypot(other.d - vertex.d, other.h - vertex.h);
+  let ud = length > 1e-9 ? (other.d - vertex.d) / length : 1;
+  let uh = length > 1e-9 ? (other.h - vertex.h) / length : 0;
+  if ((at.d - vertex.d) * ud + (at.h - vertex.h) * uh < 0) { ud = -ud; uh = -uh; }
+  const horizontal: 1 | -1 = ud < 0 ? -1 : 1;
+  const radius = Math.max(Math.hypot(at.d - vertex.d, at.h - vertex.h), 1e-6);
+  let bd = ud + horizontal;
+  let bh = uh;
+  const bl = Math.hypot(bd, bh);
+  if (bl < 1e-9) { bd = 0; bh = 1; } else { bd /= bl; bh /= bl; }
+  return {
+    vertex, line: { d: ud, h: uh }, horizontal, radius,
+    start: { d: vertex.d + horizontal * radius, h: vertex.h },
+    end: { d: vertex.d + ud * radius, h: vertex.h + uh * radius },
+    label: { d: vertex.d + bd * radius, h: vertex.h + bh * radius },
+    value: Math.atan2(Math.abs(uh), Math.abs(ud)) * 180 / Math.PI,
+  };
+}
+
 export function dimensionGeometry(dim: Dimension): DimensionGeometry {
   const { a, b, at } = dim;
+  if (dim.kind === 'angle') {
+    const g = angleGeometry(dim);
+    return { start: g.start, end: g.end, value: g.value };
+  }
   if (dim.kind === 'height') {
     return { start: { ...a }, end: { ...at }, value: a.h };
   }

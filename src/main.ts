@@ -13,8 +13,10 @@ import {
   type Anchor,
   type Dimension, type DimensionKind, type Point2, type Sample,
 } from './profile';
-import { disposeScan, loadScan, type Scan } from './scan';
+import { disposeScan, loadScan, matchesScan, type Scan } from './scan';
 import { addHeightMorph, applyBlend, blendHeights, removeHeightMorph } from './compare';
+import { BUNDLE_EXTENSION, isBundle, readBundle, writeBundle } from './bundle';
+import { showProgress, type Progress } from './progress';
 import { canPickFiles, pickScanFiles, readRemembered, rememberedScan, rememberScan } from './scanStore';
 import { AreaTool, parseAreas, parseFactors, type Area, type AreaProject } from './areas';
 import type { EarthFactors } from './volume';
@@ -39,7 +41,7 @@ app.innerHTML = `
     <header class="header">
       <div class="brand"><span class="logo">${iconSvg()}</span><div>Track Profile<div class="subtitle">Dein Gelände im Profil</div></div></div>
       <div class="header-actions">
-        <label class="file-button"><input id="project-file" type="file" accept=".json,application/json">Projekt öffnen</label>
+        <label class="file-button"><input id="project-file" type="file" accept=".trackprofile,.zip,.json,application/json">Projekt öffnen</label>
         <button id="cancel-project" disabled>Öffnen abbrechen</button>
         <button id="save-project" disabled>Projekt speichern</button>
         <button id="export" class="primary" disabled>Exportieren…</button>
@@ -48,11 +50,13 @@ app.innerHTML = `
     <div class="workspace">
       <aside class="sidebar">
         <div class="section"><h2>01 · Scan</h2>
-          <label class="file-button primary"><input id="scan-file" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2">＋ Scan-Dateien laden</label>
-          <p>Bei glTF auch die zugehörigen Dateien auswählen. Alles bleibt auf deinem Gerät.</p>
+          <label class="file-button primary"><input id="scan-file" type="file" multiple accept=".glb,.gltf,.obj,.mtl,.bin,.png,.jpg,.jpeg,.webp,.ktx2">＋ Scan-Dateien laden</label>
+          <p>Bei glTF und OBJ auch die zugehörigen Dateien (z. B. .bin, .mtl, Texturen) auswählen. Alles bleibt auf deinem Gerät.</p>
+          <button id="replace-scan" class="wide" disabled title="Anderen Scan laden und Routen, Bemaßungen und Flächen behalten">Scan austauschen…</button>
+          <input id="replace-scan-file" type="file" multiple hidden accept=".glb,.gltf,.obj,.mtl,.bin,.png,.jpg,.jpeg,.webp,.ktx2">
           <button id="top-view-setup" class="wide" disabled>Draufsicht für Export festlegen…</button>
           <div id="compare" class="compare" hidden>
-            <label class="file-button wide"><input id="compare-file" type="file" multiple accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2">⇄ Bearbeitete Version vergleichen…</label>
+            <label class="file-button wide"><input id="compare-file" type="file" multiple accept=".glb,.gltf,.obj,.mtl,.bin,.png,.jpg,.jpeg,.webp,.ktx2">⇄ Bearbeitete Version vergleichen…</label>
             <div id="compare-controls" class="compare-controls" hidden>
               <div class="compare-name" id="compare-name"></div>
               <input id="compare-slider" type="range" min="0" max="1000" value="0" step="1" list="compare-ticks" aria-label="Überblenden zwischen Original und Bearbeitung"><datalist id="compare-ticks"></datalist>
@@ -60,7 +64,7 @@ app.innerHTML = `
               <button id="compare-remove" class="wide">Vergleich entfernen</button>
             </div>
           </div>
-          <div id="status" class="status">Lade einen GLB- oder glTF-Scan, um zu beginnen.</div>
+          <div id="status" class="status">Lade einen GLB-, glTF- oder OBJ-Scan, um zu beginnen.</div>
         </div>
         <div class="section"><h2>02 · Routen</h2>
           <div id="route-list" class="route-list"></div>
@@ -333,6 +337,8 @@ let comparison: Scan | null = null;
 let comparisonToken = 0;
 /** Slider position between the original (0) and the edited version (1). */
 let blendValue = 0;
+/** True while the slider is being dragged. */
+let blendMoving = false;
 /** Current blend of the terrain: 0 without a comparison. */
 const currentBlend = () => (comparison ? blendValue : 0);
 /** Dimensions are shown only at the blend they were drawn at (within half a percent). */
@@ -388,6 +394,9 @@ const FULL_SAMPLES = 20000;
 const areaTool = new AreaTool({
   root: areasRoot,
   scan: () => scan,
+  heightAt: (x, z) => surfaceHeight(x, z),
+  terrainMoving: () => blendMoving,
+  terrainKey: () => `${comparisonToken}|${!!comparison}|${currentBlend()}`,
   zero: () => zero,
   pickGround: (x, y) => pickGround(x, y),
   toScreen: (x, y, z) => toScreen(x, y, z),
@@ -942,6 +951,7 @@ function updateUI(): void {
   element<HTMLButtonElement>('add-route').disabled = !scan;
   element<HTMLButtonElement>('top-view-setup').disabled = !scan;
   element<HTMLElement>('compare').hidden = !scan;
+  element<HTMLButtonElement>('replace-scan').disabled = !scan;
   element<HTMLButtonElement>('undo').disabled = !history.length;
   element<HTMLButtonElement>('remove').disabled = !route?.points.length;
   element<HTMLButtonElement>('clear').disabled = !route?.points.length;
@@ -1505,8 +1515,15 @@ interface Project {
   activeIndex: number;
   site?: SiteInfo;
   topView?: TopViewSetting;
+  /** Edited version loaded for the before/after comparison, and the slider position. */
+  comparison?: ProjectComparison;
 }
+interface ProjectComparison { scanName: string; fingerprint: string; blend: number }
 let pendingProject: Project | null = null;
+/** Comparison of the opened project that still has to be loaded. */
+let pendingComparison: ProjectComparison | null = null;
+/** Files of the project's comparison, read right after opening the project (while the browser still allows asking). */
+let prefetchedComparison: { files: File[]; handles: FileSystemFileHandle[] } | null = null;
 
 const isNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 function profilePoint(value: unknown): { d: number; h: number } {
@@ -1583,11 +1600,16 @@ function projectFrom(value: unknown): Project {
   const t = p.topView as Record<string, unknown> | undefined;
   const savedTopView = t && isNumber(t.x) && isNumber(t.z) && isNumber(t.height) && t.height > 0 && typeof t.shape === 'string' && t.shape in INSET_ASPECTS
     ? { x: t.x, z: t.z, height: t.height, shape: t.shape as InsetShape } : undefined;
-  return { version: 2, scanName: p.scanName, fingerprint: p.fingerprint, zero: p.zero, spacing: p.spacing, routes: projectRoutes, activeIndex, site: savedSite, topView: savedTopView, areas: parseAreas(p.areas, routePoints), areaFactors: parseFactors(p.areaFactors) };
+  return { version: 2, scanName: p.scanName, fingerprint: p.fingerprint, zero: p.zero, spacing: p.spacing, routes: projectRoutes, activeIndex, site: savedSite, topView: savedTopView, areas: parseAreas(p.areas, routePoints), areaFactors: parseFactors(p.areaFactors), comparison: parseComparison(p.comparison) };
+}
+function parseComparison(value: unknown): ProjectComparison | undefined {
+  const c = value as Record<string, unknown> | null | undefined;
+  if (!c || typeof c.scanName !== 'string' || typeof c.fingerprint !== 'string' || !isNumber(c.blend)) return undefined;
+  return { scanName: c.scanName.slice(0, 500), fingerprint: c.fingerprint, blend: Math.min(1, Math.max(0, c.blend)) };
 }
 
 function applyProject(project: Project): void {
-  if (!scan || scan.fingerprint !== project.fingerprint) throw new Error(`Der Scan passt nicht zum Projekt. Wähle den originalen Scan „${project.scanName}“ und seine zugehörigen Dateien.`);
+  if (!scan || !matchesScan(project.fingerprint, scan)) throw new Error(`Der Scan passt nicht zum Projekt. Wähle den originalen Scan „${project.scanName}“ und seine zugehörigen Dateien.`);
   spacing = project.spacing;
   spacingInput.value = String(spacing);
   zero = project.zero;
@@ -1611,12 +1633,43 @@ function applyProject(project: Project): void {
   chart.resetView();
   refreshAll();
   setStatus(`Projekt mit ${routes.length} Route${routes.length === 1 ? '' : 'n'} geöffnet. ${status.textContent}`, status.classList.contains('warn') ? 'warn' : 'normal');
+  pendingComparison = project.comparison ?? null;
+  if (!pendingComparison) prefetchedComparison = null;
+  void restoreComparison();
+}
+
+/** Load the opened project's comparison scan by itself where the browser remembers it; otherwise ask for it. */
+async function restoreComparison(): Promise<void> {
+  const wanted = pendingComparison;
+  if (!wanted || !scan) return;
+  if (comparison?.fingerprint === wanted.fingerprint) { pendingComparison = null; setBlend(wanted.blend); return; }
+  let found = prefetchedComparison;
+  prefetchedComparison = null;
+  if (!found) {
+    const handles = await rememberedScan(wanted.fingerprint);
+    const files = handles ? await readRemembered(handles) : null;
+    if (handles && files) found = { files, handles };
+  }
+  if (found && await openComparison(found.files, found.handles)) return;
+  if (pendingComparison !== wanted) return;
+  setStatus(`Das Projekt enthält einen Vergleich mit „${wanted.scanName}“. Wähle die Datei über „Bearbeitete Version vergleichen…“, dann stellt sich der Regler auf ${blendLabel(wanted.blend)}.`, 'warn');
+}
+
+/** Ask for read access to the remembered comparison files while the project is being opened. */
+async function prefetchComparison(project: Project): Promise<void> {
+  prefetchedComparison = null;
+  if (!project.comparison) return;
+  const handles = await rememberedScan(project.comparison.fingerprint);
+  const files = handles ? await readRemembered(handles) : null;
+  if (handles && files) prefetchedComparison = { files, handles };
 }
 
 on('cancel-project', () => {
   pendingProject = null;
+  pendingComparison = null;
+  prefetchedComparison = null;
   element<HTMLButtonElement>('cancel-project').disabled = true;
-  setStatus(scan ? `${scan.filename} bleibt geöffnet.` : 'Lade einen GLB- oder glTF-Scan, um zu beginnen.');
+  setStatus(scan ? `${scan.filename} bleibt geöffnet.` : 'Lade einen GLB-, glTF- oder OBJ-Scan, um zu beginnen.');
 });
 function currentProject(): Project | null {
   if (!scan) return null;
@@ -1626,25 +1679,62 @@ function currentProject(): Project | null {
     areas: areaTool.areas.length ? areaTool.toProject() : undefined,
     areaFactors: areaTool.areas.length ? { ...areaTool.factors } : undefined,
     routes: routes.map((r) => ({ name: r.name, color: r.color, visible: r.visible, points: r.points, dimensions: r.dimensions, selected: r.selected, labelAt: r.labelAt, width: r.width || undefined })),
+    comparison: comparison ? { scanName: comparison.filename, fingerprint: comparison.fingerprint, blend: blendValue }
+      : pendingComparison ?? undefined,
   };
 }
-on('save-project', () => {
+/** File name for a saved project: the facility name, or else the scan's name. */
+function projectFileName(): string {
+  const base = (site.name.trim() || scan?.filename.replace(/\.[^.]+$/, '') || 'track-profile').replace(/[\\/:*?"<>|]+/g, '_');
+  return base + BUNDLE_EXTENSION;
+}
+on('save-project', () => { void saveProject(); });
+async function saveProject(): Promise<void> {
   const project = currentProject();
-  if (!project) return;
-  const url = URL.createObjectURL(new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' }));
-  const link = document.createElement('a');
-  link.href = url; link.download = 'track-profile-project.json'; link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-});
+  if (!project || !scan) return;
+  const progress = showProgress('Projekt wird gespeichert');
+  try {
+    await progress.step('Scan wird ins Projekt gepackt', 0);
+    const blob = await writeBundle({ ...project, scanModified: scan.modified }, scan.files, (f) => progress.step('Scans werden ins Projekt gepackt', f), comparison?.files ?? []);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url; link.download = projectFileName(); link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    setStatus(`Projekt mit Scan gespeichert (${num(blob.size / 1048576, 1)} MB). Es lässt sich ohne erneute Scan-Auswahl öffnen.`);
+  } catch (error) { report(error); }
+  finally { progress.close(); }
+}
 projectFile.addEventListener('change', async () => {
   try {
     const file = projectFile.files?.[0];
     if (!file) return;
+    if (await isBundle(file)) {
+      const progress = showProgress('Projekt wird geöffnet');
+      try {
+        await progress.step('Projektdatei wird gelesen', 0);
+        const bundle = await readBundle(file, (f) => progress.step('Projektdatei wird gelesen', f));
+        pendingProject = projectFrom(bundle.project);
+        element<HTMLButtonElement>('cancel-project').disabled = false;
+        // The edited version for the comparison travels in the bundle too.
+        prefetchedComparison = bundle.compareFiles.length ? { files: bundle.compareFiles, handles: [] } : null;
+        if (scan && matchesScan(pendingProject.fingerprint, scan)) { applyProject(pendingProject); return; }
+        if (bundle.files.length) { await openScan(bundle.files, undefined, false, progress); return; }
+      } catch (error) {
+        pendingProject = null;
+        element<HTMLButtonElement>('cancel-project').disabled = true;
+        throw error;
+      } finally { progress.close(); }
+      setStatus(`Die Projektdatei enthält keinen Scan. Wähle den Scan „${pendingProject.scanName}“ und seine zugehörigen Dateien, um das Projekt zu öffnen.`, 'warn');
+      return;
+    }
     pendingProject = projectFrom(JSON.parse(await file.text()));
     element<HTMLButtonElement>('cancel-project').disabled = false;
-    if (scan && scan.fingerprint === pendingProject.fingerprint) { applyProject(pendingProject); return; }
+    if (scan && matchesScan(pendingProject.fingerprint, scan)) { await prefetchComparison(pendingProject); applyProject(pendingProject); return; }
     // Reopen the scan from where it was loaded before, if the browser remembers it and it has not moved.
     const handles = await rememberedScan(pendingProject.fingerprint);
+    // Ask for access to the comparison right away too, while the browser still counts this as the user's action.
+    if (handles) await readRemembered(handles);
+    await prefetchComparison(pendingProject);
     if (handles) {
       setStatus(`„${pendingProject.scanName}“ wird geöffnet…`);
       const files = await readRemembered(handles);
@@ -1667,6 +1757,36 @@ scanFile.closest('label')!.addEventListener('click', async (event) => {
     if (handles?.length) await openScan(await Promise.all(handles.map((h) => h.getFile())), handles);
   } catch (error) { report(error); }
 });
+// Replace the scan but keep routes, dimensions and areas (they stay at their model coordinates).
+async function replaceScan(files: File[], handles?: FileSystemFileHandle[]): Promise<void> {
+  const project = currentProject();
+  if (!project) return;
+  // Keep the comparison: it is loaded again against the new scan.
+  if (comparison) prefetchedComparison = { files: comparison.files, handles: [] };
+  pendingProject = { ...project, fingerprint: '', scanName: '' };
+  replacingScan = true;
+  try {
+    if (await openScan(files, handles) && scan) setStatus(`Scan durch „${scan.filename}“ ersetzt. Routen, Bemaßungen und Flächen wurden übernommen.${scan.warning ? ` ${scan.warning}` : ''}`, scan.warning ? 'warn' : 'normal');
+  } finally {
+    replacingScan = false;
+    if (pendingProject?.fingerprint === '') pendingProject = null;
+  }
+}
+const replaceScanFile = element<HTMLInputElement>('replace-scan-file');
+on('replace-scan', () => {
+  if (!canPickFiles) { replaceScanFile.click(); return; }
+  void (async () => {
+    try {
+      const handles = await pickScanFiles();
+      if (handles?.length) await replaceScan(await Promise.all(handles.map((h) => h.getFile())), handles);
+    } catch (error) { report(error); }
+  })();
+});
+replaceScanFile.addEventListener('change', async () => {
+  if (!replaceScanFile.files?.length) return;
+  try { await replaceScan(Array.from(replaceScanFile.files)); } finally { replaceScanFile.value = ''; }
+});
+
 scanFile.addEventListener('change', async () => {
   if (!scanFile.files?.length) return;
   try { await openScan(Array.from(scanFile.files)); } finally { scanFile.value = ''; }
@@ -1674,21 +1794,28 @@ scanFile.addEventListener('change', async () => {
 
 /** True while the dev server restores the last scan and project after a reload. */
 let restoringDevSession = false;
+/** True while "Scan austauschen" loads a new scan for the open project. */
+let replacingScan = false;
 
 /** Load scan files. With `quiet`, a fingerprint mismatch returns false instead of reporting an error. */
-async function openScan(files: File[], handles?: FileSystemFileHandle[], quiet = false): Promise<boolean> {
+async function openScan(files: File[], handles?: FileSystemFileHandle[], quiet = false, sharedProgress?: Progress): Promise<boolean> {
+  const progress = sharedProgress ?? showProgress(pendingProject ? 'Projekt wird geöffnet' : 'Scan wird geladen');
   try {
     setStatus('Scan wird geladen und aufbereitet…');
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    const loaded = await loadScan(files);
-    if (pendingProject && pendingProject.fingerprint !== loaded.fingerprint && quiet) {
-      disposeScan(loaded);
-      return false;
+    const loaded = await loadScan(files, (label, fraction) => progress.step(label, fraction));
+    if (pendingProject && !replacingScan && !matchesScan(pendingProject.fingerprint, loaded)) {
+      if (quiet) { disposeScan(loaded); return false; }
+      progress.close();
+      const ok = window.confirm(`Der gewählte Scan „${loaded.filename}“ ist nicht der, mit dem das Projekt gespeichert wurde („${pendingProject.scanName}“).\n\nTrotzdem verwenden? Routen, Bemaßungen und Flächen bleiben an ihren Koordinaten im Modell.`);
+      if (!ok) {
+        disposeScan(loaded);
+        setStatus(`Wähle den Scan „${pendingProject.scanName}“ und seine zugehörigen Dateien, oder „Öffnen abbrechen“.`, 'warn');
+        return false;
+      }
     }
-    if (pendingProject && pendingProject.fingerprint !== loaded.fingerprint) {
-      disposeScan(loaded);
-      throw new Error(`Der Scan passt nicht zum Projekt. Wähle den originalen Scan „${pendingProject.scanName}“ und seine zugehörigen Dateien.`);
-    }
+    if (!pendingProject) { pendingComparison = null; prefetchedComparison = null; }
+    if (pendingProject) pendingProject = { ...pendingProject, fingerprint: loaded.fingerprint, scanName: loaded.filename };
+    await progress.step('Projekt wird aufgebaut', null);
     clearComparison();
     if (scan) { scene.remove(scan.root); disposeScan(scan); }
     for (const gfx of graphics.values()) disposeGraphics(gfx);
@@ -1711,11 +1838,13 @@ async function openScan(files: File[], handles?: FileSystemFileHandle[], quiet =
     site = { name: '', address: '', scanDate: isoDate(loaded.modified) };
     topView = null;
     if (pendingProject) applyProject(pendingProject); else refreshAll();
+    if (loaded.warning) setStatus(`${status.textContent} ${loaded.warning}`, 'warn');
     if (!restoringDevSession) void saveDevScan(files);
     // Set up the export's top view right away, unless the project already has one.
-    if (!topView && !restoringDevSession) topViewDialog.open();
+    if (!topView && !restoringDevSession) { progress.close(); topViewDialog.open(); }
     return true;
   } catch (error) { report(error); return false; }
+  finally { if (!sharedProgress) progress.close(); }
 }
 
 // ---------------------------------------------------------------- before/after comparison
@@ -1728,13 +1857,16 @@ function blendLabel(blend: number): string {
 }
 
 /** Move the slider and everything that depends on it: both scans, routes, profile and dimensions shown. */
-function setBlend(blend: number): void {
+function setBlend(blend: number, final = true): void {
   blendValue = Math.min(1, Math.max(0, blend));
+  blendMoving = !final;
   compareSlider.value = String(Math.round(blendValue * 1000));
   if (!scan || !comparison) return;
   applyBlend(scan.root, comparison.root, blendValue);
   element<HTMLElement>('compare-value').textContent = `${num(blendValue * 100, 0)} %`;
   refreshGraphics();
+  // Volumes follow the terrain: a coarse preview while the slider moves, the full result when it is released.
+  areaTool.refresh(false, !final);
   updateUI();
 }
 
@@ -1756,8 +1888,8 @@ function clearComparison(): void {
 }
 
 /** Load the edited version and prepare both scans so the slider can move between them. */
-async function openComparison(files: File[]): Promise<void> {
-  if (!scan) return;
+async function openComparison(files: File[], handles?: FileSystemFileHandle[]): Promise<boolean> {
+  if (!scan) return false;
   clearComparison();
   const token = comparisonToken;
   const base = scan;
@@ -1767,40 +1899,69 @@ async function openComparison(files: File[]): Promise<void> {
     setStatus('Bearbeitete Version wird geladen…');
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     edited = await loadScan(files);
-    if (outdated()) { disposeScan(edited); return; }
+    if (outdated()) { disposeScan(edited); return false; }
     if (!base.bounds.intersectsBox(edited.bounds)) {
       throw new Error('Die beiden Scans überlappen nicht. Beide Versionen müssen im selben Koordinatensystem exportiert sein (gleicher Ausschnitt, gleiche Lage).');
     }
     const progress = (offset: number) => (fraction: number) => setStatus(`Höhenunterschiede werden berechnet… ${Math.round((offset + fraction) * 50)} %`);
     const there = await addHeightMorph(base.root, edited.heightAt, progress(0), outdated);
-    if (outdated()) { disposeScan(edited); return; }
+    if (outdated()) { disposeScan(edited); return false; }
     const back = await addHeightMorph(edited.root, base.heightAt, progress(1), outdated);
-    if (outdated()) { disposeScan(edited); return; }
+    if (outdated()) { disposeScan(edited); return false; }
     comparison = edited;
     edited = null;
     scene.add(comparison.root);
     element<HTMLElement>('compare-name').textContent = comparison.filename;
     element<HTMLElement>('compare-controls').hidden = false;
-    setBlend(blendValue);
+    if (handles) void rememberScan(comparison.fingerprint, handles);
+    // A project's comparison brings back its slider position.
+    const wanted = pendingComparison;
+    pendingComparison = null;
+    setBlend(wanted && wanted.fingerprint === comparison.fingerprint ? wanted.blend : blendValue);
     const coverage = there.vertices ? there.covered / there.vertices : 0;
     const raise = Math.max(there.maxRaise, back.maxLower);
     const lower = Math.max(there.maxLower, back.maxRaise);
     const summary = `Vergleich mit ${comparison.filename}: bis zu ${num(raise)} m aufgetragen und ${num(lower)} m abgetragen. Mit dem Regler zwischen Original und Bearbeitung wechseln; Routen und Höhenprofil folgen dem Zwischenstand.`;
     if (coverage < 0.5) setStatus(`${summary} Achtung: nur ${Math.round(coverage * 100)} % des Originals liegen unter oder über der Bearbeitung. Prüfe, ob beide Scans dieselbe Lage haben.`, 'warn');
+    else if (wanted && wanted.fingerprint !== comparison.fingerprint) setStatus(`${summary} Hinweis: Das ist nicht die Datei „${wanted.scanName}“, mit der das Projekt gespeichert wurde.`, 'warn');
     else setStatus(summary);
+    return true;
   } catch (error) {
     if (edited) disposeScan(edited);
     if (scan === base && token === comparisonToken) removeHeightMorph(base.root);
     report(error);
+    return false;
   }
 }
 
+// With the File System Access API, remember the comparison's files so projects can reopen it later.
+compareFile.closest('label')!.addEventListener('click', async (event) => {
+  if (!canPickFiles) return;
+  event.preventDefault();
+  try {
+    const handles = await pickScanFiles();
+    if (handles?.length) await openComparison(await Promise.all(handles.map((h) => h.getFile())), handles);
+  } catch (error) { report(error); }
+});
 compareFile.addEventListener('change', async () => {
   if (!compareFile.files?.length) return;
   try { await openComparison(Array.from(compareFile.files)); } finally { compareFile.value = ''; }
 });
+let blendFrame = 0;
 compareSlider.addEventListener('input', () => {
-  // Snap to the blends of the route's dimensions, so they are easy to find again.
+  // Update at most once per frame while dragging.
+  if (blendFrame) return;
+  blendFrame = requestAnimationFrame(() => {
+    blendFrame = 0;
+    // Snap to the blends of the route's dimensions, so they are easy to find again.
+    let value = Number(compareSlider.value) / 1000;
+    for (const d of activeRoute()?.dimensions ?? []) if (!d.hidden && Math.abs(dimensionBlend(d) - value) < 0.012) value = dimensionBlend(d);
+    setBlend(value, false);
+  });
+});
+compareSlider.addEventListener('change', () => {
+  cancelAnimationFrame(blendFrame);
+  blendFrame = 0;
   let value = Number(compareSlider.value) / 1000;
   for (const d of activeRoute()?.dimensions ?? []) if (!d.hidden && Math.abs(dimensionBlend(d) - value) < 0.012) value = dimensionBlend(d);
   setBlend(value);

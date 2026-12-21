@@ -83,6 +83,8 @@ export function sampleRoute(
   heightAt: (x: number, z: number) => number | null,
   maxSamples = 20000,
   closed = false,
+  /** Loop only: metres along the spline (from the first point) where the samples begin, e.g. the finish line. */
+  startOffset = 0,
 ): { samples: Sample[]; limited: boolean; spacing: number } {
   if (points.length < 2) return { samples: [], limited: false, spacing: 0 };
   if (!Number.isFinite(spacing) || spacing <= 0) throw new Error('Sampling spacing must be greater than zero.');
@@ -94,8 +96,11 @@ export function sampleRoute(
   const count = Math.min(required, maxSamples);
   const result: Sample[] = [];
   let distance = 0;
+  const loop = closed && points.length > 2;
+  const u0 = loop ? (((startOffset / length) % 1) + 1) % 1 : 0;
   for (let i = 0; i < count; i++) {
-    const p = curve.getPointAt(i / (count - 1));
+    const u = u0 + i / (count - 1);
+    const p = curve.getPointAt(u > 1 ? u - 1 : u);
     if (i > 0) distance += Math.hypot(p.x - result[i - 1].x, p.z - result[i - 1].z);
     result.push({ x: p.x, z: p.z, distance, height: heightAt(p.x, p.z) });
   }

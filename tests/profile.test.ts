@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { anchorDimension, anchorPoint, reanchorDimension, resolveAnchor, controlPointDistances, dimensionGeometry, fitScale, gridSteps, insertionIndex, measure, sampleRoute } from '../src/profile';
+import { angleGeometry, anchorDimension, anchorPoint, reanchorDimension, resolveAnchor, controlPointDistances, dimensionGeometry, fitScale, gridSteps, insertionIndex, measure, sampleRoute } from '../src/profile';
 
 describe('dimensions', () => {
   const a = { d: 0, h: 0 };
@@ -8,6 +8,21 @@ describe('dimensions', () => {
     expect(dimensionGeometry({ id: '1', kind: 'aligned', a, b, at: a }).value).toBeCloseTo(5);
     expect(dimensionGeometry({ id: '2', kind: 'horizontal', a, b, at: { d: 1, h: 9 } }).value).toBeCloseTo(3);
     expect(dimensionGeometry({ id: '3', kind: 'vertical', a, b, at: { d: -2, h: 1 } }).value).toBeCloseTo(4);
+  });
+  it('measures the angle of a line against the horizontal', () => {
+    // Ramp rising 1 m over 1.732 m: 30°, arc at the lip (the end nearer to `at`).
+    const lip = { d: 1.732, h: 1 };
+    const g = angleGeometry({ id: '5', kind: 'angle', a, b: lip, at: { d: 2.5, h: 1.2 } });
+    expect(g.value).toBeCloseTo(30, 1);
+    expect(g.vertex).toEqual(lip);
+    expect(g.horizontal).toBe(1);
+    expect(g.line.d).toBeGreaterThan(0);
+    expect(g.line.h).toBeGreaterThan(0);
+    expect(dimensionGeometry({ id: '5', kind: 'angle', a, b: lip, at: { d: 2.5, h: 1.2 } }).value).toBeCloseTo(30, 1);
+    // Downhill lines report the same unsigned angle; the arc follows the side of `at`.
+    const down = angleGeometry({ id: '6', kind: 'angle', a: { d: 0, h: 1 }, b: { d: 1, h: 0 }, at: { d: -0.5, h: 1.1 } });
+    expect(down.value).toBeCloseTo(45);
+    expect(down.horizontal).toBe(-1);
   });
   it('reports the absolute height for height markers', () => {
     const g = dimensionGeometry({ id: '4', kind: 'height', a: { d: 2, h: 7.5 }, b: { d: 2, h: 7.5 }, at: { d: 4, h: 9 } });

@@ -39,6 +39,11 @@ export interface Dimension {
   b: ProfilePoint;
   at: ProfilePoint;
   hidden?: boolean;
+  /**
+   * Blend between the original (0) and the edited comparison scan (1) at which the dimension was drawn.
+   * The dimension is shown only at that blend. Missing means 0 (the original).
+   */
+  blend?: number;
   /** Ties the dimension to places on the terrain so it follows the route when the route is edited. */
   anchors?: DimensionAnchors;
 }

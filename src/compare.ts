@@ -22,6 +22,16 @@ export interface MorphStats {
 
 const BATCH = 20000;
 
+/**
+ * Terrain height shown at blend `t`: the linear blend of both scans. Where only one scan has a surface,
+ * that scan's height (the edited one only once it is faded in).
+ */
+export function blendHeights(original: number | null, edited: number | null, t: number): number | null {
+  if (t <= 0 || edited === null) return original;
+  if (original === null) return edited;
+  return original + t * (edited - original);
+}
+
 function meshesOf(root: THREE.Object3D): THREE.Mesh[] {
   const meshes: THREE.Mesh[] = [];
   const seen = new Set<THREE.BufferGeometry>();

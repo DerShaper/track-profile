@@ -30,6 +30,12 @@ export interface AreaProject { name: string; color: string; visible: boolean; po
 export interface AreaHost {
   root: THREE.Group;
   scan(): Scan | null;
+  /** Terrain height as shown (with a comparison: the blend of both scans). */
+  heightAt(x: number, z: number): number | null;
+  /** Changes whenever the shown terrain changes (e.g. the comparison slider), so volumes are recomputed. */
+  terrainKey(): string;
+  /** True while the shown terrain is changing continuously; volumes are then coarse previews. */
+  terrainMoving(): boolean;
   /** Local zero height (model units), for showing and entering fixed base heights. */
   zero(): number;
   pickGround(clientX: number, clientY: number): Point2 | null;
@@ -199,15 +205,15 @@ export class AreaTool {
   /** Volume of an area (cached). While a corner is being dragged, a coarse preview is computed instead. */
   result(area: Area, preview = false): Computed {
     const scan = this.host.scan();
-    preview ||= !!this.drag?.moved;
-    const key = `${JSON.stringify(area.points)}|${JSON.stringify(area.holes)}|${JSON.stringify(area.base)}`;
+    preview ||= !!this.drag?.moved || this.host.terrainMoving();
+    const key = `${JSON.stringify(area.points)}|${JSON.stringify(area.holes)}|${JSON.stringify(area.base)}|${this.host.terrainKey()}`;
     const slot = `${area.id}|${preview}`;
     const cached = this.computed.get(slot);
     if (cached?.key === key) return cached;
     let computed: Computed;
     if (!scan) computed = { key, result: null, error: 'Kein Scan geladen.' };
     else {
-      try { computed = { key, result: computeVolume(area.points, scan.heightAt, area.base, preview ? PREVIEW_CELLS : FULL_CELLS, area.holes), error: null }; }
+      try { computed = { key, result: computeVolume(area.points, (x, z) => this.host.heightAt(x, z), area.base, preview ? PREVIEW_CELLS : FULL_CELLS, area.holes), error: null }; }
       catch (error) { computed = { key, result: null, error: error instanceof Error ? error.message : String(error) }; }
     }
     this.computed.set(slot, computed);
@@ -437,7 +443,7 @@ export class AreaTool {
     for (const [id, gfx] of this.graphics) if (!ids.has(id)) { gfx.dispose(); this.graphics.delete(id); this.computed.delete(`${id}|true`); this.computed.delete(`${id}|false`); }
     for (const area of this.areas) {
       const selected = area.id === this.selectedId;
-      const key = `${JSON.stringify(area.points)}|${JSON.stringify(area.holes)}|${JSON.stringify(area.base)}|${area.color}|${area.visible}|${selected}|${preview}|${!!this.host.scan()}|${this.showLabels}|${this.showBase}`;
+      const key = `${JSON.stringify(area.points)}|${JSON.stringify(area.holes)}|${JSON.stringify(area.base)}|${area.color}|${area.visible}|${selected}|${preview}|${!!this.host.scan()}|${this.showLabels}|${this.showBase}|${this.host.terrainKey()}`;
       const existing = this.graphics.get(area.id);
       if (existing?.key === key) continue;
       existing?.dispose();
@@ -526,7 +532,7 @@ export class AreaTool {
       let cx = 0, cz = 0;
       for (const p of area.points) { cx += p.x; cz += p.z; }
       cx /= area.points.length; cz /= area.points.length;
-      const h = scan.heightAt(cx, cz) ?? result.edgeMax;
+      const h = this.host.heightAt(cx, cz) ?? result.edgeMax;
       const label = this.labelSprite(`${area.name}: ${formatVolume(result.fill)}`, area.color);
       label.position.set(cx, h + lift * 4, cz);
       group.add(label);
@@ -547,7 +553,7 @@ export class AreaTool {
       disposables.push(holeMaterial);
       [area.points, ...area.holes].forEach((ring, r) => ring.forEach((p, i) => {
         const sprite = new THREE.Sprite(r ? holeMaterial : material);
-        sprite.position.set(p.x, (scan.heightAt(p.x, p.z) ?? 0) + lift, p.z);
+        sprite.position.set(p.x, (this.host.heightAt(p.x, p.z) ?? 0) + lift, p.z);
         sprite.renderOrder = 11;
         sprite.userData.corner = { ring: r, index: i };
         sprite.userData.base = r ? holeMaterial : material;
@@ -630,7 +636,7 @@ export class AreaTool {
     disposables.push(material);
     this.draft.forEach((p, i) => {
       const sprite = new THREE.Sprite(material);
-      sprite.position.set(p.x, (scan.heightAt(p.x, p.z) ?? 0) + lift, p.z);
+      sprite.position.set(p.x, (this.host.heightAt(p.x, p.z) ?? 0) + lift, p.z);
       sprite.renderOrder = 12;
       sprite.userData.px = i === 0 && this.draft!.length >= 3 ? 17 : 12;
       group.add(sprite);
@@ -658,7 +664,7 @@ export class AreaTool {
     const out: number[] = [];
     let prev: THREE.Vector3 | null = null;
     for (const p of path) {
-      const h = scan.heightAt(p.x, p.z);
+      const h = this.host.heightAt(p.x, p.z);
       const v = h === null ? null : new THREE.Vector3(p.x, h + lift, p.z);
       if (prev && v) out.push(prev.x, prev.y, prev.z, v.x, v.y, v.z);
       prev = v;
@@ -710,7 +716,7 @@ export class AreaTool {
   }
 
   private screenOf(p: Point2): { x: number; y: number } | null {
-    const h = this.host.scan()?.heightAt(p.x, p.z);
+    const h = this.host.heightAt(p.x, p.z);
     if (h === null || h === undefined) return null;
     const s = this.host.toScreen(p.x, h + this.lift(), p.z);
     return s.behind ? null : s;
